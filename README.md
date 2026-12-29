@@ -48,6 +48,8 @@ If Claude finishes a turn with a permission denial, the panel shows the tool nam
 
 If you continued a blocked investigation in Claude Code, let that turn finish and close the interactive session first. The panel checks `claude agents --json` before resuming. Only an explicit investigation resume can accept a later completed turn in the same conversation after verifying the saved transcript prefix. Planning and implementation still require the exact latest receipt.
 
+After a blocked investigation or plan, **Continuar con la evidencia reunida** uses two turns in the same Claude chat to consolidate existing findings and prepare a plan without tools or fresh queries. Keep any unverified checks in the plan. Implementation still requires separate authorization.
+
 ## Stage skills
 
 With a repository configured, open **Skills** to edit and preview the Markdown instructions for each of the eight stages. **Guardar skill** applies to future turns across cases on this Mac. The panel takes a snapshot when it reserves a turn. Private overrides live in SQLite under `.control/`. **Restaurar original** restores the matching [built-in skill](stage_skills). A stale edit returns HTTP 409.

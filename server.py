@@ -222,7 +222,9 @@ class Center:
 
     def action(self, body):
         fields = {"action","id","revision","chat","confirmed"}
-        require(isinstance(body, dict) and fields <= body.keys() <= fields | {"steps","workflow","assignment","check"})
+        require(isinstance(body, dict) and fields <= body.keys() <= fields | {"steps","workflow","assignment","check","evidence_only"})
+        if "evidence_only" in body:
+            require(body["evidence_only"] is True and body["action"] == "resume" and "check" not in body)
         if "check" in body:
             require(isinstance(body["check"], str))
         if "workflow" in body:
@@ -246,7 +248,7 @@ class Center:
         with self.lock:
             job = self.store.request(pid, revision, action, chat, enforce=True, steps=steps,
                                      workflow=body.get("workflow"), assignment=body.get("assignment"),
-                                     check=body.get("check"))
+                                     check=body.get("check"), evidence_only=body.get("evidence_only",False))
             if action in ("take","prepare_claim"):
                 return {"taken":True}
             if action == "cancel":
