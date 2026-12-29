@@ -37,7 +37,7 @@ document.querySelectorAll("[data-icon]").forEach(el => el.innerHTML = icon(el.da
 icons.support=icons.issue;
 const views = [["Guardia","radar"],["Necesita decisión","decision","Decisión"],["En progreso","working","En curso"],
   ["Terminado","done","Listos"],["Nuevas","issue"],["Seguimiento","star","Seguidos"],["Reviews","pr"]];
-const FOLLOWING = 5, REVIEWS = 6;
+const DECISIONS = 1, FOLLOWING = 5, REVIEWS = 6;
 const kinds = {support:"Soporte",dag:"DAG", lag:"Atraso", pd:"PagerDuty", issue:"Ticket", pr:"Pull request"};
 const sources = {manual:"Registro manual",slack:"Slack",claude:"Claude",codex:"Codex",composer:"Composer", pagerduty:"PagerDuty", github:"GitHub", linear:"Linear", monitor:"Monitor", observer:"Observer", ci:"CI"};
 const stages = {detected:"Detectado", investigating:"Investigando", plan:"Plan", implementation:"Implementación", review:"Review", merge:"Merge", deploy:"Deploy", validated:"Validado"};
@@ -132,9 +132,9 @@ function inView(c, view) {
   if (view === REVIEWS) return Boolean(c.review && (c.stage==="review" || reviewing(c)));
   if (view === 4) return isNew(c);
   if (view === 3) return c.stage === "validated";
-  if (c.stage === "validated") return (view === 1 && needs(c)) || (view === 2 && active(c));
+  if (c.stage === "validated") return (view === DECISIONS && needs(c)) || (view === 2 && active(c));
   if (view === 0) return ["dag","pd","lag"].includes(c.scope.kind);
-  if (view === 1) return needs(c) || c.support?.closed;
+  if (view === DECISIONS) return needs(c) || c.support?.closed;
   if (view === 2 && c.workflow?.state === "decision") return false;
   if (view === 2 && ["authorized","review"].includes(c.workflow?.state)) return true;
   if (view === 2) return active(c) || (c.support && !c.support.closed && !isNew(c)) || (!c.support && (!c.historical && !needs(c) && (c.status === "working" || c.stage !== "detected")));
@@ -160,7 +160,7 @@ function chooseLinear() {
     if (!options.has(key)) options.set(key,{name,count:0});
     options.get(key).count++;
   }
-  dialog("Estados de Linear", `<p>Filtra los tickets de todas las vistas. Los demás casos siguen visibles.</p>
+  dialog("Estados de Linear", `<p>Los permisos pendientes siempre aparecen en Necesita decisión. El filtro solo afecta a los tickets de Linear.</p>
     <div class="linear-presets"><button class="text" data-preset="default">Predeterminados</button>
       <button class="text" data-preset="all">Todos</button><button class="text" data-preset="none">Ninguno</button></div>
     <div class="linear-options">${[...options].map(([key,item])=>`<label>
@@ -186,6 +186,12 @@ if (location.hash.startsWith("#key=")) history.replaceState(null, "", "/");
 let pendingLink = true;
 const compact = matchMedia("(max-width: 775px)");
 const dateGroups = {today:"Hoy", yesterday:"Ayer", week:"Esta semana", last_week:"Semana pasada", older:"Anteriores", unknown:"Sin fecha"};
+const decisionGroups = {permissions:"Esperando tu permiso",linear:"Linear",github:"GitHub",slack:"Slack",airflow:"Airflow",pagerduty:"PagerDuty",other:"Otros"};
+const decisionSource = {issue:"linear",pr:"github",support:"slack",dag:"airflow",lag:"airflow",pd:"pagerduty"};
+function bucketFor(c) {
+  if (view!==DECISIONS) return c.origin_group || "unknown";
+  return c.permission ? "permissions" : decisionSource[c.scope.kind] || "other";
+}
 const zone = "Etc/GMT+6";
 const localDate = new Intl.DateTimeFormat("es-MX", {timeZone:zone,day:"numeric",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
 const attention = c => active(c) || reviewing(c) || c.priority === "P1";
@@ -199,13 +205,14 @@ function originLabel(c) {
 }
 function foldKey(bucket) { return view+"."+bucket; }
 function renderGroups(cards, row, searching) {
-  if (!grouped) return cards.map(row).join("");
+  const decisions = view===DECISIONS;
+  if (!decisions && !grouped) return cards.map(row).join("");
   const folds = searching ? searchFolds : folded;
   if (!searching) {
     const storageKey = "desk.urgent."+view;
     const previous = new Set((sessionStorage.getItem(storageKey) || "").split(","));
     const current = cards.filter(attention).map(c=>{
-      const key = foldKey(c.origin_group || "unknown");
+      const key = foldKey(bucketFor(c));
       const signal = key+"."+c.id+"."+c.priority+"."+(active(c) || reviewing(c));
       if (!previous.has(signal)) folded.delete(key);
       return signal;
@@ -213,16 +220,20 @@ function renderGroups(cards, row, searching) {
     sessionStorage.setItem(storageKey, current.join(","));
     localStorage.setItem("desk.folds", [...folded].join(","));
   }
-  return Object.entries(dateGroups).map(([bucket,label])=>{
-    const subset=cards.filter(c=>(c.origin_group || "unknown")===bucket);
+  return Object.entries(decisions ? decisionGroups : dateGroups).map(([bucket,label])=>{
+    const subset=cards.filter(c=>bucketFor(c)===bucket);
     if (!subset.length) return "";
+    const count = `<span class="bucket-count">${subset.length}</span>`;
+    if (bucket==="permissions") return `<div class="date-section" data-decision-group="permissions">
+      <h3 class="bucket permission-heading">${icon("lock")} ${label} ${count}</h3>
+      ${subset.map(row).join("")}</div>`;
     const key=foldKey(bucket);
     const p1=subset.filter(c=>c.priority==="P1").length, running=subset.filter(c=>active(c) || reviewing(c)).length;
     const flags=[p1 && p1+" P1", running && running+" en curso"].filter(Boolean).join(" · ");
     const hide=folds.has(key);
-    return `<div class="date-section">
+    return `<div class="date-section" ${decisions ? `data-decision-group="${bucket}"` : ""}>
       <button class="bucket" data-bucket="${bucket}" aria-expanded="${!hide}" aria-controls="group-${bucket}">
-        ${icon(hide?"right":"down")} ${label} <span class="bucket-count">${subset.length}</span>
+        ${icon(hide?"right":"down")} ${label} ${count}
         ${flags ? `<span class="attention">${flags}</span>` : ""}
       </button>
       <div id="group-${bucket}" ${hide?"hidden":""}>${subset.map(row).join("")}</div></div>`;
@@ -233,6 +244,14 @@ function notify(text) {
   $("#toast").hidden = false;
   $("#toast").textContent = text;
   toastTimer = setTimeout(() => $("#toast").hidden = true, 3800);
+}
+function permissionBanner(c, inline=false, listed=false) {
+  const {provider,tool,token} = c.permission;
+  return `<div class="permission-banner${listed ? " in-queue" : ""}">
+    <div><strong>${safe(providerNames[provider])} solicita permiso</strong>
+      <div>${inline ? "" : safe(c.title)+" · "}<code>${safe(tool)}</code></div></div>
+    <button class="secondary" data-permission="${safe(token)}">Revisar permiso</button>
+  </div>`;
 }
 function render() {
   if (!data) return;
@@ -253,25 +272,22 @@ function render() {
     ${data.native ? '<button class="secondary" data-skills>Skills</button>' : ""}
     <button class="secondary" data-access>Conexiones</button>
     ${data.interactive ? '<button class="primary" data-report>+ Registrar fallo</button>' : ""}</div>`;
-  $("#permissions").innerHTML = data.cases.filter(c=>c.permission).map(c=>`
-    <div class="permission-banner">
-      <div><strong>${safe(providerNames[c.permission.provider])} solicita permiso</strong>
-        <div>${safe(c.title)} · <code>${safe(c.permission.tool)}</code></div></div>
-      <button class="secondary" data-permission="${c.permission.token}">Revisar permiso</button>
-    </div>`).join("");
-  const visible = data.cases.filter(matchesLinear);
+  const permissions = data.cases.filter(c=>c.permission);
   const followed = followedCases(data.cases);
-  const cardsFor = i => i === FOLLOWING ? followed : visible.filter(c => inView(c,i));
+  const cardsFor = i => i===FOLLOWING ? followed : data.cases.filter(c =>
+    (i===DECISIONS && c.permission) || (matchesLinear(c) && inView(c,i)));
   $("nav").innerHTML = views.map(([name,symbol,short],i) => {
     const count = cardsFor(i).length;
-    return `<button data-view="${i}" aria-label="${name} · ${count}" ${i === view ? 'aria-current="page"' : ""}>
-      ${icon(symbol)}${short ? `<span class="full-label">${name}</span><span class="short-label">${short}</span>` : name}<b>${count}</b></button>`;
+    const pending = i===DECISIONS && permissions.length ? `Permisos pendientes · ${permissions.length}` : "";
+    return `<button data-view="${i}" aria-label="${name} · ${count}${pending ? " · "+pending : ""}" ${i === view ? 'aria-current="page"' : ""}>
+      ${icon(symbol)}${short ? `<span class="full-label">${name}</span><span class="short-label">${short}</span>` : name}<b${pending ? ` class="has-permissions" title="${pending}"` : ""}>${count}</b></button>`;
   }).join("");
   const free = Math.max(0, data.capacity - data.used);
   $("#capacity").innerHTML = `<div class="agent-top">${icon("agent")} Agentes <span>${data.used} / ${data.capacity}</span></div>
     <div class="meter">${Array.from({length:data.capacity},(_,i) => i<data.used ? '<i class="used"></i>' : '<i></i>').join("")}</div>
     <small>${free} ${free === 1 ? "plaza disponible" : "plazas disponibles"}</small>`;
-  const tickets = data.cases.filter(c => c.scope.kind==="issue" && inView(c,view));
+  const decisions = view===DECISIONS;
+  const tickets = data.cases.filter(c => c.scope.kind==="issue" && inView(c,view) && !(decisions && c.permission));
   const linear=$("#linearFilter");
   linear.hidden=!tickets.length;
   linear.innerHTML=`${icon("issue")} Estados de Linear · ${tickets.filter(matchesLinear).length}/${tickets.length} ${icon("down")}`;
@@ -283,26 +299,36 @@ function render() {
   const term = norm($("#search").value.trim());
   cards = cards.filter(c => (!filter || c.scope.kind === filter) &&
     norm([c.title,c.key,c.evidence,c.summary?.fields.problem,c.linear_status,sources[c.source],c.chat?.id,specLabel(c.assignment),c.support?.queue].join(" ")).includes(term));
+  $("#permissions").innerHTML = permissions.map(c=>permissionBanner(c,false,decisions && cards.includes(c))).join("");
+  $("#groupDates").hidden = decisions;
   $("#groupDates").setAttribute("aria-pressed", String(grouped));
   if ($("#sort").value !== "time") {
     cards.sort((a,b)=>(Date.parse(b.origin_at)||0)-(Date.parse(a.origin_at)||0));
     if ($("#sort").value === "priority") cards.sort((a,b) => a.priority.localeCompare(b.priority));
   }
+  if (decisions) {
+    const order = Object.keys(decisionGroups);
+    cards.sort((a,b)=>a.permission && b.permission ? a.permission.expires-b.permission.expires :
+      order.indexOf(bucketFor(a))-order.indexOf(bucketFor(b)));
+  }
   $("#count").textContent = cards.length;
   if (!cards.some(c=>c.id===selected)) {
     const last = sessionStorage.getItem("desk.selected."+view);
-    selected = cards.find(c=>c.id===last)?.id || cards.find(c=>!grouped || !folded.has(foldKey(c.origin_group || "unknown")) || attention(c))?.id || cards[0]?.id;
+    const available = c => !(decisions || grouped) || !folded.has(foldKey(bucketFor(c))) || attention(c);
+    selected = (decisions && cards.find(c=>c.permission)?.id) || cards.find(c=>c.id===last && available(c))?.id ||
+      cards.find(available)?.id || cards[0]?.id;
     document.body.classList.remove("focused");
   }
   if (selected && !term && !filter) sessionStorage.setItem("desk.selected."+view,selected);
   $("#list").innerHTML = renderGroups(cards, c => {
     const {current, line} = stageProgress(c);
     const review = c.review?.history[0];
+    const permission = decisions && c.permission;
     return `
     <div class="case-row"><button class="row" data-case="${c.id}" aria-pressed="${c.id===selected}">
       <span class="row-top">${priority(c)}<strong>${md.compact(c.title)}</strong>${linearBadge(c)}</span>
       <span class="row-dates">${originLabel(c)}<time title="${utc(c.observed_at)}">Observación · ${relative(c.observed_at)}</time></span>
-      <span class="excerpt">${md.compact((view===REVIEWS && review?.report?.verdict) || flowSummary(c) || c.summary?.fields.problem || c.evidence)}</span>
+      ${permission ? "" : `<span class="excerpt">${md.compact((view===REVIEWS && review?.report?.verdict) || flowSummary(c) || c.summary?.fields.problem || c.evidence)}</span>`}
       <span class="row-foot">
         ${rowProgress(c, current)}
         <span class="row-meta">
@@ -313,8 +339,8 @@ function render() {
       </span>
       ${line}
       ${view===REVIEWS ? `<small class="assigned">${icon("pr")}${safe(c.scope.repo)} #${c.scope.number} · ${review?.head ? "Review" : "Observado"} <code>${safe((review?.head || c.scope.sha).slice(0,8))}</code></small>` :
-        c.assignment ? `<small class="assigned">${icon("agent")}${c.locked || c.workflow?.plan ? "Chat · "+safe(specLabel(c.chat?.assignment)) : "Próximo · "+safe(specLabel(selectedSpec(c)))}</small>` : ""}${icon("right")}
-    </button>${followButton(c)}</div>`;
+        !permission && c.assignment ? `<small class="assigned">${icon("agent")}${c.locked || c.workflow?.plan ? "Chat · "+safe(specLabel(c.chat?.assignment)) : "Próximo · "+safe(specLabel(selectedSpec(c)))}</small>` : ""}${icon("right")}
+    </button>${followButton(c)}${permission ? permissionBanner(c,true) : ""}</div>`;
   }, Boolean(term || filter)) || `<div class="empty">${icon(view===FOLLOWING && !term ? "star" : "search")}${
     term || filter ? 'Sin coincidencias. <button class="text" data-clear>Limpiar búsqueda</button>' :
     view===FOLLOWING && data.interactive ? 'Marca la estrella de un caso para verlo aquí.' :
@@ -970,6 +996,11 @@ function observation(c) {
 }
 function openLink() {
   const chat = location.hash.slice(1);
+  if (data && chat==="decisions") {
+    $(`[data-view="${DECISIONS}"]`).click();
+    history.replaceState(null,"","/");
+    return;
+  }
   if (data && (chat==="reviews" || chat.startsWith("reviews/"))) {
     view=REVIEWS;
     selected=data.cases.find(c=>inView(c,REVIEWS) && c.id===chat.slice(8))?.id;
@@ -1160,7 +1191,7 @@ async function refresh(force=false) {
     const previous = data?.cases.find(c=>c.id===selected);
     if (view===2 && flow && !active(selectedCase) && needs(selectedCase) && flow.state!=="authorized"
         && (previous?.workflow?.state!==flow.state || previous?.workflow?.investigation!==flow.investigation)) {
-      view=1; filter=""; $("#search").value="";
+      view=DECISIONS; filter=""; $("#search").value="";
       notify(flow.state==="decision" ? "Plan listo. Revisa la propuesta antes de autorizar." : "El flujo se detuvo. Revisa el último turno.");
     }
     data = fresh; lastMinute = minute;

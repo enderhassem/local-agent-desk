@@ -291,7 +291,8 @@ catch { document.getElementById('result').textContent='Aislado'; }
             expect(page.locator("[data-finding]")).to_have_count(0)
             expect(page.locator("[data-review]")).to_be_enabled()
 
-    def test_permission_review_partial_history_and_open_on_mobile(self):
+    @contextmanager
+    def permission_panel(self):
         from unittest.mock import patch
         import codex_local
         from test_implementation import setup
@@ -303,6 +304,57 @@ catch { document.getElementById('result').textContent='Aislado'; }
             center.store.checked.add("codex")
             center.store.codex_route = codex_local.route_identity(rpc.call("account/read"))
         with patch("server.Center.refresh_codex",profile), patch("codex_local.connect",rpc.client), panel(self.root) as page:
+            yield page, rpc
+
+    def test_decisions_pin_live_permissions_above_filtered_source_groups(self):
+        from support import publish
+        from test_support import event
+        store = Ledger(self.root/"personal")
+        for ticket, state, status in (("DEMO-1","Blocked","decision"), ("DEMO-2","Backlog","decision"),
+                                      ("DEMO-3","Backlog","working")):
+            store.observe(sample(title=ticket, scope=dict(kind="issue",id=ticket), source="linear",
+                                 linear_status=state, status=status))
+        store.observe(sample(title="Demo PR", source="github", status="decision", stage="review",
+                             scope=dict(kind="pr",repo="demo/repo",number=7,sha="a"*40)))
+        thread = publish(event(assignee="operator"), store)
+        store.propose(thread, 1, "implementation")
+        with self.permission_panel() as (page, _):
+            def show_all():
+                page.locator("#linearFilter").click()
+                page.locator("[data-preset=all]").click()
+                page.locator("[data-apply-linear]").click()
+
+            page.locator('[data-view="2"]').click()
+            show_all()
+            ticket = page.locator("[data-case]").filter(has_text="DEMO-3")
+            ticket.click()
+            page.locator('[data-action="investigate"]').click()
+            expect(page.locator("#detail [data-permission]")).to_be_visible(timeout=10000)
+            page.reload()  # Restore the default Linear filter while the agent waits.
+            page.locator('[data-view="1"]').click()
+            groups = page.locator("[data-decision-group]")
+            expect(groups.first).to_have_attribute("data-decision-group","permissions")
+            expect(page.locator("[data-case]")).to_have_count(4)
+            for group, title in (("linear","DEMO-1"), ("github","Demo PR"), ("slack","#support")):
+                expect(page.locator(f"[data-decision-group={group}] [data-case]")).to_contain_text(title)
+            permissions = page.locator("[data-decision-group=permissions]")
+            expect(permissions.locator("[data-case]")).to_contain_text("DEMO-3")
+            show_all()
+            linear = page.locator("[data-decision-group=linear]")
+            expect(linear).to_contain_text("DEMO-2")
+            expect(ticket).to_have_count(1)
+            linear.locator("[data-case]").first.click()
+            ticket.click()
+            expect(page.locator("#detail [data-permission]")).to_be_visible()
+            permissions.locator("[data-permission]").click()
+            page.locator("dialog [data-deny]").click()
+            expect(permissions).to_have_count(0)
+            expect(linear).to_contain_text("DEMO-3")
+            expect(ticket).to_have_count(1)
+
+    def test_permission_review_partial_history_and_open_on_mobile(self):
+        from unittest.mock import patch
+        with self.permission_panel() as (page, rpc):
             page.set_viewport_size({"width":390,"height":844})
             page.locator("[data-case]").first.click()
             page.locator('[data-action="investigate"]').click()
