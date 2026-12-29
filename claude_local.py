@@ -3,6 +3,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import fcntl
 import hashlib
+import inspection
 from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -43,11 +44,27 @@ LOOKUPS["composer_staging"] = LOOKUPS["composer"]
 READ_TOOLS = [f"mcp__{server}__{tool}" for server, tools in LOOKUPS.items() for tool in tools.split()]
 
 
+# Only configure exact MCP tools whose connector independently enforces read-only SQL.
+# Never add arbitrary SQL executors to --allowedTools.
+TRUSTED_SQL = frozenset()
+
+
+def automatic_read(tool, arguments, repo, github):
+    if tool in TRUSTED_SQL:
+        sql = arguments.get("sql")
+        if not isinstance(sql, str) or not arguments.keys() <= {"sql", "limit", "dry_run"}:
+            return False
+        # Reject batches and obvious effects here. The connector is the authority.
+        sql = sql.rstrip().removesuffix(";")
+        return bool(re.match(r"\s*(?:select|with)\b", sql, re.I) and ";" not in sql
+                    and not re.search(r"\b(?:insert|update|delete|merge|create|alter|drop|grant|revoke|"
+                                      r"truncate|call|execute|copy|export|into|load|set|lock)\b", sql, re.I))
+    return tool in READ_TOOLS or inspection.allows(tool, arguments, repo, github)
+
+
 def investigation_flags():
     # Plan mode rejects MCP calls missing readOnlyHint even with explicit grants.
-    # Keep SQL subject to the local profile's existing permission on a read-only
-    # server. Do not grant SQL execution to an arbitrary installation.
-    eligible = READ_TOOLS + ["mcp__bigquery__execute_bq_sql", "mcp__bigquery__execute_bq_sql_staging"]
+    eligible = READ_TOOLS + sorted(TRUSTED_SQL) + ["mcp__bigquery__execute_bq_sql", "mcp__bigquery__execute_bq_sql_staging"]
     # The profile may also grant send, clear or other writes. Veto those before use.
     other_mcp = "^mcp__(?!(?:" + "|".join(re.escape(name.removeprefix("mcp__")) for name in eligible) + ")$)"
     hook = {"matcher":other_mcp, "hooks":[{"type":"command",
@@ -561,7 +578,10 @@ def run(store, job, stop):
             if repo:
                 prompt = planning.local_prompt(job)
                 if not implement and not evidence_only:
-                    prompt = ("Puedes consultar los MCP de lectura del perfil. En este turno nuevo, verifica "
+                    prompt = ("Tu directorio inicial es la raíz del repositorio. Para consultar, prefiere "
+                              "Read, Glob, Grep y los MCP de lectura. Usa comandos simples con rutas "
+                              "relativas. Evita programas auxiliares o variables para leer archivos. "
+                              "En este turno nuevo, verifica "
                               "la evidencia pendiente de turnos anteriores con las herramientas disponibles. "
                               "Si una operación es denegada en este turno, no la repitas ni busques otra vía. "
                               "Entrega también los hallazgos parciales.\n" + prompt)
@@ -591,7 +611,13 @@ def run(store, job, stop):
                     store.update(job,"running")
                     if repo:
                         def ask(tool, args, partial):
-                            return not evidence_only and store.permissions.ask(store,job,chat,stop,tool,args,partial)
+                            if evidence_only or not current():
+                                return False
+                            if automatic_read(tool, args, repo, job["data"]["scope"].get("repo")):
+                                if job.get("activity"):
+                                    job["activity"].add("Lectura automática", tool)
+                                return current()
+                            return store.permissions.ask(store,job,chat,stop,tool,args,partial)
                         events,err = stream_turn(proc,prompt,chat,stop,ask,job.get("activity"))
                         if stop.is_set():
                             store.update(job,"cancelled",note="Se detuvo el proceso local de Claude.")

@@ -91,6 +91,39 @@ class ClaudeWork(TestCase):
                 dict(type="control_request",request_id="fixture",request=self.permission)]
         return iter(json.dumps(dict(e,session_id=chat)).encode() for e in stream)
 
+    def test_known_reads_continue_without_a_prompt_during_investigation_and_plan(self):
+        self.job["activity"] = Activity()
+        job = self.job
+        for tool, args in (("Bash", {"command":"git diff --stat"}),
+                           ("mcp__claude_ai_Linear__SearchEntities", {"queries":["fixture"]})):
+            self.permission = dict(subtype="can_use_tool",tool_name=tool,input=args)
+            with patch("approvals.WAIT_SECONDS", 0):
+                job = claude_local.run(self.store,job,Event())
+            proc = self.start.return_value.__enter__.return_value
+            reply = json.loads(proc.stdin.write.call_args.args[0])["response"]["response"]
+            self.assertEqual(reply,dict(behavior="allow",updatedInput=args))
+        self.assertIn("Lectura automática", [e["label"] for e in self.job["activity"].snapshot()["events"]])
+
+    def test_sql_requires_a_trusted_read_only_connector_and_a_single_read(self):
+        tool = "mcp__demo__query"
+        def check(sql):
+            return claude_local.automatic_read(tool, {"sql":sql}, self.repo, None)
+        self.assertFalse(check("SELECT 1"))
+        with patch.object(claude_local, "TRUSTED_SQL", {tool}):
+            self.assertTrue(check("WITH example AS (SELECT 1 n) SELECT n FROM example;"))
+            self.assertFalse(check("SELECT 1; DELETE FROM example"))
+            self.assertFalse(check("WITH example AS (DELETE FROM items RETURNING *) SELECT * FROM example"))
+            self.assertFalse(check("SELECT 1 INTO example"))
+
+    def test_mixed_command_requires_a_decision(self):
+        self.permission = dict(subtype="can_use_tool",tool_name="Bash",
+                               input={"command":"git status && git add example.py"})
+        with patch("approvals.WAIT_SECONDS", 0):
+            claude_local.run(self.store,self.job,Event())
+        proc = self.start.return_value.__enter__.return_value
+        reply = json.loads(proc.stdin.write.call_args.args[0])["response"]["response"]
+        self.assertEqual(reply["behavior"], "deny")
+
     def test_evidence_only_consolidates_a_blocked_answer_and_plans_without_more_lookups(self):
         self.plan_call = 3
         self.denied = True
