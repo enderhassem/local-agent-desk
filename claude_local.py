@@ -26,6 +26,34 @@ BINARY = Path.home() / ".local/bin/claude"
 TIMEOUT = 90
 FIXTURE = "Respuesta de prueba de Claude. " + DEMO_ANSWER
 
+# Tool names only, never arguments from an agent, ticket, or permission prompt.
+LOOKUPS = {
+    "bigquery": "get_bq_dataset_info get_bq_table_info list_bq_datasets list_bq_tables",
+    "composer": "dag_link dag_runs failed_tasks_with_logs list_dags list_environments task_instances task_log",
+    "gcloud_logs": "gke_pod_logs query_logs query_logs_url recent_errors",
+    "pagerduty": "browse_activity browse_change_events browse_incidents browse_services browse_schedules",
+    "github": "get_file_contents get_issue get_pull_request get_pull_request_files issue_read pull_request_read "
+              "list_commits list_issues list_pull_requests search_code search_issues search_pull_requests",
+    "claude_ai_Linear": "RetrieveEntities QueryIssueActivity SearchEntities DescribeEntityTypes",
+    "claude_ai_Slack": "slack_search_public_and_private slack_search_public slack_read_thread "
+                       "slack_read_channel slack_search_channels slack_search_users slack_read_user_profile",
+}
+LOOKUPS["composer_staging"] = LOOKUPS["composer"]
+READ_TOOLS = [f"mcp__{server}__{tool}" for server, tools in LOOKUPS.items() for tool in tools.split()]
+
+
+def investigation_flags():
+    # Plan mode rejects MCP calls missing readOnlyHint even with explicit grants.
+    # Keep SQL subject to the local profile's existing permission on a read-only
+    # server. Do not grant SQL execution to an arbitrary installation.
+    eligible = READ_TOOLS + ["mcp__bigquery__execute_bq_sql", "mcp__bigquery__execute_bq_sql_staging"]
+    # The profile may also grant send, clear or other writes. Veto those before use.
+    other_mcp = "^mcp__(?!(?:" + "|".join(re.escape(name.removeprefix("mcp__")) for name in eligible) + ")$)"
+    hook = {"matcher":other_mcp, "hooks":[{"type":"command",
+            "command":"echo 'Solo se permiten consultas en esta etapa.' >&2; exit 2"}]}
+    return ["--tools", "Read,Glob,Grep,Bash,ToolSearch", "--allowedTools", ",".join(READ_TOOLS),
+            "--settings", json.dumps({"hooks":{"PreToolUse":[hook]}})]
+
 
 def models(fetch):
     offered = {}
@@ -232,18 +260,66 @@ def transcript(directory, chat, native=False, repo=None):
     return paths[0]
 
 
-def readback(directory, chat, turn, spec, receipt=None, native=False, repo=None):
+def tool_names(names):
+    return list(dict.fromkeys(name for name in names if matches(r"[\w.:-]{1,256}", name)))
+
+
+def _collect_denials(event, calls, denied):
+    blocks = event["message"].get("content", [])
+    if event["type"] == "user" and (isinstance(blocks, str) or any(b.get("type") == "text" for b in blocks)):
+        calls.clear()
+        denied.clear()
+    for block in blocks if isinstance(blocks, list) else []:
+        if block.get("type") == "tool_use" and block.get("id"):
+            calls[block["id"]] = block.get("name")
+        elif (block.get("type") == "tool_result" and block.get("is_error")
+              and str(block.get("content")).startswith("Permission for this tool use was denied")):
+            denied.append(calls.get(block.get("tool_use_id")))
+
+
+def readback(directory, chat, turn, spec, receipt=None, native=False, repo=None, recover=None, resume=False):
     path = transcript(directory,chat,native,repo)
-    # Tool results can make a long-lived transcript large. Keep only the last message.
+    # Keep only the final message and tool names. Never save arguments or tool outputs.
     digest, last = hashlib.sha256(), None
+    calls, denied = {}, []
+    owner = None
+    matched = False
     with path.open("rb") as lines:
         for line in lines:
             digest.update(line)
-            if line.strip():
-                obj = json.loads(line)
-                if obj.get("type") in ("assistant","user"):
-                    last = obj
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            if obj.get("type") == "session-owner":
+                current = (obj.get("accountUuid"), obj.get("organizationUuid"))
+                if matched and (obj.get("sessionId") != chat or current != owner):
+                    raise Blocked("Cambió la cuenta del chat.")
+                owner = current
+            if obj.get("type") in ("assistant","user"):
+                if matched and (obj.get("sessionId") != chat or obj.get("isSidechain")):
+                    raise Blocked("El historial contiene otra sesión.")
+                last = obj
+                if recover and not matched and obj.get("sessionId") == chat:
+                    _collect_denials(obj, calls, denied)
+            # The user may have continued a blocked investigation in the native CLI.
+            # Match the original bytes before reading any later activity.
+            if (recover or resume) and receipt and not matched and digest.hexdigest() == receipt:
+                matched = True
+                if (not last or last.get("sessionId") != chat or last.get("uuid") != turn
+                        or last["type"] != "assistant" or last["message"].get("model") != spec["model"]):
+                    raise Blocked("No coincide el turno guardado.")
+                if recover:
+                    blocks = last["message"].get("content", [])
+                    answer = "\n".join(b["text"] for b in blocks if b.get("type") == "text")
+                    if answer.strip():
+                        recover(tool_names(denied), answer)
+                    return receipt
     checksum = digest.hexdigest()
+    if matched and resume and checksum != receipt:
+        if (not owner or not owner[0] or last["type"] != "assistant" or last.get("uuid") == turn
+                or not valid_uuid(last.get("uuid")) or last["message"].get("stop_reason") != "end_turn"):
+            raise Blocked("El chat cambió y no se pudo confirmar que haya terminado.")
+        return checksum
     if (not turn or not last or last.get("sessionId") != chat
             or last.get("uuid") != turn or last["type"] != "assistant"
             or last["message"].get("model") != spec["model"] or (receipt and receipt != checksum)):
@@ -251,9 +327,23 @@ def readback(directory, chat, turn, spec, receipt=None, native=False, repo=None)
     return checksum
 
 
+def require_closed_chat(chat, directory, env):
+    """An interactive CLI can hold the same ID even when it is waiting for input."""
+    try:
+        result = subprocess.run([str(BINARY), "agents", "--json"], cwd=directory, env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=True)
+        sessions = json.loads(result.stdout)
+        if not isinstance(sessions, list) or not all(isinstance(item, dict) for item in sessions):
+            raise ValueError()
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise Blocked("No se pudo comprobar si Claude ya está usando el chat.") from exc
+    if any(item.get("sessionId") == chat for item in sessions):
+        raise Blocked("El chat está abierto en Claude Code. Cuando termine, ciérralo antes de continuar aquí.")
+
+
 def previous_turn(store, job):
     with store.db() as db:
-        return db.execute("""SELECT runs.receipt,attempts.note FROM runs JOIN attempts ON runs.attempt=attempts.id
+        return db.execute("""SELECT runs.receipt,attempts.note,attempts.state FROM runs JOIN attempts ON runs.attempt=attempts.id
                              WHERE problem=? AND chat=? AND turn=? AND verified IS NOT NULL""",
                           (job["problem"],job["chat"],job.get("previous") or job.get("turn"))).fetchone()
 
@@ -266,7 +356,7 @@ def workspace(store):
     return store.claude.identity
 
 
-def verify(store, job):
+def verify(store, job, *, recover=False):
     try:
         repo = job.get("repo")
         with isolated(store.root,job["chat"],bool(repo)) as directory:
@@ -274,12 +364,20 @@ def verify(store, job):
             if not row or not row["receipt"]:
                 raise Blocked()
             identity, checksum = row["receipt"].split(":")
-            readback(directory,job["chat"],job["turn"],job["assignment"],checksum,identity.startswith("cli-"),repo)
+            # Older launchers kept the receipt but dropped the answer on denial.
+            def save_partial(names, answer):
+                store.backfill_partial(job["id"], job["chat"], job["turn"], row["receipt"], names, answer)
+            legacy = (recover and identity == ClaudeCode.identity and job.get("state") == "blocked"
+                      and "partial_answer" not in job)
+            readback(directory,job["chat"],job["turn"],job["assignment"],checksum,identity.startswith("cli-"),
+                     repo, recover=save_partial if legacy else None)
+            return legacy
     except Exception:
         raise Blocked("No se pudo confirmar el hilo de Claude. No se envió un mensaje.") from None
 
 def inspect(store, job):
-    verify(store,job)
+    if verify(store,job,recover=True):
+        return  # Verified the historical turn only. Leave its original timestamp intact.
     store.update(job,job["state"],note=job["note"],verified=True)
 
 
@@ -307,12 +405,14 @@ def project_command(directory, repo, spec, chat, resume, implement):
     # Use the local CLI's profile, settings, skills, MCP servers and permission rules.
     # A headless turn cannot approve a new permission prompt on the user's behalf.
     # --print otherwise auto-starts project .mcp.json, even from an untrusted PR.
-    mode = "acceptEdits" if implement else "plan"
+    mode = "acceptEdits" if implement else "dontAsk"
     args = [str(BINARY), "--print", "--output-format","stream-json", "--verbose",
             "--setting-sources","user",
             "--model",spec["model"], "--effort",spec["effort"], "--permission-mode",mode,
             "--permission-prompts","none", "--prompt-suggestions","false",
             "--system-prompt-snapshot","off"]
+    if not implement:
+        args.extend(investigation_flags())
     if resume:
         args += ["--resume",str(transcript(directory,chat,True,repo))]
     else:
@@ -350,6 +450,10 @@ def run(store, job, stop):
         transport = nullcontext() if native else HTTPServer(("127.0.0.1",0),Turn)
         with isolated(store.root,chat,bool(repo)) as directory, transport as service:
             previous = None
+            if repo:
+                args, env = project_command(directory,repo,spec,chat,bool(job["chat"]),implement)
+                if job["chat"]:
+                    require_closed_chat(chat, directory, env)
             if job["chat"]:
                 checking_history = True
                 prior = previous_turn(store,job)
@@ -358,11 +462,17 @@ def run(store, job, stop):
                 identity, checksum = prior["receipt"].split(":")
                 if identity != workspace(store):
                     raise Blocked("Cambió el espacio de Claude.")
-                readback(directory,chat,job["previous"],spec,checksum,native,repo)
+                handoff = bool(repo and job["action"] == "resume" and prior["state"] == "blocked")
+                readback(directory,chat,job["previous"],spec,checksum,native,repo,resume=handoff)
                 checking_history = False
                 previous = prior["note"]
             if repo:
                 prompt = planning.local_prompt(job)
+                if not implement:
+                    prompt = ("Puedes consultar los MCP de lectura del perfil. En este turno nuevo, verifica "
+                              "la evidencia pendiente de turnos anteriores con las herramientas disponibles. "
+                              "Si una operación es denegada en este turno, no la repitas ni busques otra vía. "
+                              "Entrega también los hallazgos parciales.\n" + prompt)
             else:
                 prompt = planning.PROMPT if is_plan else workflow(job["data"],store.demo)
             def current():
@@ -373,9 +483,7 @@ def run(store, job, stop):
                 service.current = current
                 fixture = planning.DEMO_PLAN if is_plan else FIXTURE
                 service.answer = lambda: fixture if store.demo else store.claude.answer(spec,prompt,previous)
-            if repo:
-                args, env = project_command(directory,repo,spec,chat,bool(job["chat"]),implement)
-            else:
+            if not repo:
                 args, env = command(directory,spec,chat,bool(job["chat"]),service)
             if not current():
                 raise Blocked("La observación cambió.")
@@ -438,7 +546,9 @@ def run(store, job, stop):
                 raise Blocked("Se esperaba un turno nuevo.")
             receipt = workspace(store) + ":" + readback(directory,chat,turn,spec,native=native,repo=repo)
             if repo and result.get("permission_denials"):
+                tools = [d.get("tool_name") for d in result["permission_denials"] if isinstance(d, dict)]
                 return store.update(job,"blocked",turn=turn,verified=True,receipt=receipt,
+                                    denied_tools=tool_names(tools),partial_answer=answer,
                                     note="Claude Code denegó permisos de herramientas. Revisa el chat antes de continuar.")
             return store.update(job,"completed",turn=turn,note=answer,verified=True,receipt=receipt)
     except Blocked as exc:

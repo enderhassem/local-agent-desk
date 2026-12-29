@@ -203,6 +203,12 @@ dd code { color: #2f435f }
 .thread-id svg { width: 14px }
 .result { margin-top: 12px; padding: 11px 13px; border-radius: 8px; background: #f4f7fc; font-size: 13px; color: #415674; white-space: pre-line }
 .result.red { color: #992534; background: #fff0f2 }
+.permission-report { margin-block: 12px; padding: 11px 13px; border: 1px solid #efd9ae; border-radius: 9px; background: #fffbf3; font-size: 13px }
+.permission-report > strong { color: #93450c }
+.permission-report > code { display: block; color: #7e3c0b; margin: 5px 0 }
+.permission-report summary { padding: 8px 0; color: var(--blue) }
+.partial-answer { margin-top: 8px; border-top: 1px solid #efd9ae }
+.partial-answer h3 { margin-block: 8px }
 .proof { display: flex; align-items: center; gap: 5px; margin-top: 8px; font-size: 12px; color: #116e58 }
 .proof svg { width: 15px }
 .gates { padding: 14px 22px; font-size: 12px; color: var(--muted) }

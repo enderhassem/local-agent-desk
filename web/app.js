@@ -430,6 +430,30 @@ function planText(plan, title="Plan propuesto") {
     <h3>Validación</h3>${md.render(plan.validacion)}
     <h3>Riesgos y reversión</h3>${md.render(plan.riesgos)}`;
 }
+function partialAnswer(text) {
+  let reply;
+  try { reply = JSON.parse(text); } catch { return md.render(text); }
+  if (typeof reply?.diagnosis === "string") {
+    return md.render(reply.diagnosis) +
+      `<details class="raw-answer"><summary>Respuesta completa en JSON</summary>${md.code(text,"json")}</details>`;
+  }
+  if (Array.isArray(reply?.pasos) && [reply.objetivo, ...reply.pasos, reply.validacion, reply.riesgos]
+      .every(field=>typeof field==="string")) return planText(reply,"Borrador de plan");
+  return md.code(text,"json");
+}
+function permissionReport(attempt, resume=false) {
+  if (attempt?.state !== "blocked") return "";
+  const tools = attempt.denied_tools || [];
+  const answer = attempt.partial_answer;
+  if (!tools.length && !answer) return "";
+  return `<div class="permission-report">
+    ${tools.length ? `<strong>${tools.length===1 ? "Permiso denegado" : "Permisos denegados"}</strong>
+      ${tools.map(tool=>`<code>${safe(tool)}</code>`).join("")}` : ""}
+    ${resume ? "<small>Revisa el acceso en Claude Code. Al continuar se usará el mismo chat.</small>" : ""}
+    ${answer ? `<details class="partial-answer"><summary>Respuesta parcial · Intento #${attempt.id}</summary>
+      ${partialAnswer(answer)}</details>` : ""}
+  </div>`;
+}
 function flowPanel(c) {
   const w = c.workflow;
   if (!w) return "";
@@ -634,6 +658,7 @@ function detail(c) {
         `<div class="work-copy"><strong>${icon("agent")} ${safe(c.project)}</strong>
         <small>Shell y MCP del perfil local · Copia por caso</small><code>${safe(c.repo)}</code></div>` : ""}
       ${problem && last.note!==brief.blocked ? `<div class="result red" role="status">${md.render(last.note)}</div>` : ""}
+      ${permissionReport(last, launch==="resume" && !dirty)}
       ${quick ? `<div class="quick-start">
         ${picker(c)}
         ${launch ? `<div class="actions">${button(launch)}
@@ -709,7 +734,8 @@ function historyFor(c, id = c.chat?.id) {
       <small>Inicio · ${utc(a.started)}</small><small>Último cambio · ${utc(a.updated)}</small>
       ${a.turn ? `<small>Turno · <code>${safe(a.turn)}</code></small>` : ""}
       ${a.verified ? `<small>Lectura verificada · ${utc(a.verified)}</small>` : ""}
-      ${a.plan ? planText(a.plan) : a.note ? md.render(a.note,"result") : ""}</div>`).join("")}`);
+      ${a.plan ? planText(a.plan) : a.note ? md.render(a.note,"result") : ""}
+      ${permissionReport(a)}</div>`).join("")}`);
 }
 modal.onclose = () => { if (location.hash.startsWith("#chat/")) history.replaceState(null,"","/"); };
 function observation(c) {

@@ -26,6 +26,8 @@ class ClaudeWork(TestCase):
         self.root = Path(fixtures.enter_context(TemporaryDirectory())).resolve()
         fixtures.enter_context(patch.dict(os.environ, HOME=str(self.root), ANTHROPIC_API_KEY="fixture"))
         fixtures.enter_context(patch.object(claude_local,"BINARY",Path("/usr/bin/false")))
+        self.agents = fixtures.enter_context(patch("claude_local.subprocess.run"))
+        self.agents.return_value.stdout = b"[]"
         self.start = fixtures.enter_context(patch("claude_local.subprocess.Popen"))
         proc = self.start.return_value.__enter__.return_value
         proc.returncode = 0
@@ -67,7 +69,8 @@ class ClaudeWork(TestCase):
             dict(type="assistant",message=dict(content=[dict(type="tool_use",name="Bash")])),
             dict(type="assistant",uuid=turn,message=message),
             dict(type="result",subtype="success",result=answer,is_error=False,
-                 permission_denials=[{"tool_name":"Bash"}] if self.denied else []),
+                 permission_denials=[{"tool_name":"mcp__demo__details","tool_input":{"sql":"internal"}},
+                                     {"tool_name":"mcp__demo__details"},{"tool_name":"Bash"}] if self.denied else []),
         ]
         return "\n".join(json.dumps(dict(e,session_id=chat)) for e in stream).encode(), b""
 
@@ -90,7 +93,7 @@ class ClaudeWork(TestCase):
         attempts = self.store.board()["cases"][0]["attempts"]
         self.assertEqual([(t["state"], t["chat"]) for t in attempts],[("completed",plan["chat"])]*3)
         self.assertEqual(len({t["turn"] for t in attempts}),3)
-        for call, mode in zip(self.start.call_args_list,["plan","plan","acceptEdits"]):
+        for call, mode in zip(self.start.call_args_list,["dontAsk","dontAsk","acceptEdits"]):
             args = call.args[0]
             self.assertEqual(call.kwargs["cwd"],self.repo)
             self.assertNotIn("ANTHROPIC_API_KEY",call.kwargs["env"])
@@ -99,12 +102,27 @@ class ClaudeWork(TestCase):
             self.assertNotIn("--strict-mcp-config",args)
             self.assertNotIn("--safe-mode",args)
             self.assertNotIn("--dangerously-skip-permissions",args)
+            if mode == "dontAsk":
+                tools = args[args.index("--tools")+1].split(",")
+                self.assertIn("Read", tools)
+                self.assertTrue({"Edit","Write","Agent"}.isdisjoint(tools))
+                guard = json.loads(args[args.index("--settings")+1])["hooks"]["PreToolUse"][0]
+                for name in ("mcp__bigquery__execute_bq_sql","mcp__claude_ai_Linear__RetrieveEntities"):
+                    self.assertNotRegex(name,guard["matcher"])
+                for name in ("mcp__composer__clear_task_instances","mcp__claude_ai_Slack__slack_send_message",
+                             "mcp__bigquery__execute_bq_sql_write","mcp__other__execute_bq_sql"):
+                    self.assertRegex(name,guard["matcher"])
 
     def test_denial_stops_before_plan_and_external_turn_invalidates_readback(self):
         self.denied = True
         self.assertIsNone(claude_local.run(self.store,self.job,Event()))
         card = self.store.board()["cases"][0]
         self.assertEqual(card["chat"]["state"],"blocked")
+        attempt, = card["attempts"]
+        self.assertEqual(attempt["denied_tools"],["mcp__demo__details","Bash"])
+        self.assertEqual(attempt["partial_answer"],"Resultado de prueba.")
+        self.assertNotIn("internal",json.dumps(attempt))
+        self.assertIsNone(card["workflow"]["planning"])
         check = self.store.request(self.pid,card["revision"],"inspect",card["chat"]["id"])
         claude_local.verify(self.store,check)
         with self.transcript.open("a") as out:
@@ -112,3 +130,47 @@ class ClaudeWork(TestCase):
         with self.assertRaises(claude_local.Blocked):
             claude_local.verify(self.store,check)
         self.assertEqual(self.start.call_count,1)
+
+    def test_inspection_recovers_only_the_final_response_from_a_verified_legacy_denial(self):
+        chat,turn = str(uuid.uuid4()),str(uuid.uuid4())
+        path = self.transcript_path(self.repo,chat)
+        def line(role, *blocks):
+            return json.dumps(dict(sessionId=chat, type=role, uuid=turn if role=="assistant" else None,
+                                   message=dict(model=SPEC["model"],content=blocks)))+"\n"
+        error = dict(type="tool_result",is_error=True,content="Permission for this tool use was denied.")
+        path.write_text(json.dumps(dict(type="session-owner",sessionId=chat,accountUuid="operator"))+"\n" +
+                        line("assistant",dict(type="tool_use",name="old",id="o")) +
+                        line("user",dict(error,tool_use_id="o")) +
+                        line("user",dict(type="text",text="New request")) +
+                        line("assistant",dict(type="tool_use",name="mcp__demo__lookup",id="t")) +
+                        line("user",dict(error,tool_use_id="t")) +
+                        line("assistant",dict(type="text",text="Partial report")))
+        directory = self.store.root/"claude"/chat
+        checksum = claude_local.readback(directory,chat,turn,SPEC,native=True,repo=self.repo)
+        self.store.update(self.job,"running",chat=chat)
+        self.store.update(self.job,"blocked",turn=turn,verified=True,receipt="cli-local:"+checksum)
+        with path.open("a") as log:
+            log.write(line("user",dict(type="text",text="External request")))
+        card, = self.store.board()["cases"]
+        job = self.store.request(self.pid,card["revision"],"inspect",chat)
+        claude_local.inspect(self.store,job)
+        attempt, = self.store.board()["cases"][0]["attempts"]
+        self.assertEqual(attempt["partial_answer"],"Partial report")
+        self.assertEqual(attempt["denied_tools"],["mcp__demo__lookup"])
+        self.start.assert_not_called()
+        with self.assertRaises(claude_local.Blocked):
+            claude_local.readback(directory,chat,turn,SPEC,checksum,True,self.repo,resume=True)
+        with path.open("a") as log:
+            log.write(json.dumps(dict(sessionId=chat,type="assistant",uuid=str(uuid.uuid4()),
+                                     message=dict(model=SPEC["model"],stop_reason="end_turn")))+"\n")
+        self.agents.return_value.stdout = json.dumps([dict(sessionId=chat,status="busy")])
+        resume = self.store.request(self.pid,card["revision"],"resume",chat,True,workflow=planning.WORKFLOW,assignment=SPEC)
+        claude_local.run(self.store,resume,Event())
+        self.start.assert_not_called()
+        self.agents.return_value.stdout = b"[]"
+        card, = self.store.board()["cases"]
+        resume = self.store.request(self.pid,card["revision"],"resume",chat,True,workflow=planning.WORKFLOW,assignment=SPEC)
+        plan = claude_local.run(self.store,resume,Event())
+        self.assertEqual(plan["chat"],chat)
+        args = self.start.call_args.args[0]
+        self.assertEqual(args[args.index("--resume")+1],str(path))

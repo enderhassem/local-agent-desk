@@ -113,6 +113,35 @@ class BrowserTest(TestCase):
             expect(page.locator(".event .md a")).to_have_attribute("rel","noopener noreferrer")
             self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
 
+    def test_blocked_claude_attempt_keeps_partial_findings_and_resumes_same_chat(self):
+        from unittest.mock import patch
+        import claude_local
+        from test_claude_work import SPEC
+        store = Ledger(self.root/"personal")
+        store.interactive = True
+        store.claude = claude_local.ClaudeCode()
+        pid = store.observe(sample())
+        job = store.request(pid,1,"investigate",None,True,workflow=planning.WORKFLOW,assignment=SPEC)
+        store.update(job,"running",chat=CHAT)
+        tool = "mcp__example__read"
+        store.update(job,"blocked",verified=True,turn="one",note="Consulta pendiente.",
+                     denied_tools=[tool],partial_answer=json.dumps({"diagnosis":"Falta **evidencia**."}))
+        store.observe(sample(age=5))  # A newer observation makes the old workflow stale.
+        with patch.object(claude_local,"BINARY",Path("/usr/bin/false")), panel(self.root) as page:
+            for panel_id in ("#detail","dialog"):
+                report = page.locator(panel_id+" .permission-report")
+                expect(report.locator("code").first).to_have_text(tool)
+                report.locator(".partial-answer > summary").click()
+                expect(report.locator(".md strong")).to_have_text("evidencia")
+                if panel_id=="#detail":
+                    page.locator("[data-chat]").first.click()
+            page.keyboard.press("Escape")
+            page.route("**/api/action",lambda route: route.fulfill(status=202,json={}))
+            with page.expect_request("**/api/action") as request:
+                page.locator('[data-action="resume"]').click()
+            body = request.value.post_data_json
+            self.assertEqual((body["action"],body["chat"]),("resume",CHAT))
+
     def test_html_script_preview_has_no_panel_access_and_comments_require_exact_review(self):
         from unittest.mock import patch
         sent=[]

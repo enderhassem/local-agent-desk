@@ -82,6 +82,9 @@ class Ledger:
                     CREATE TABLE IF NOT EXISTS choices(problem TEXT PRIMARY KEY, spec TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS runs(attempt INTEGER PRIMARY KEY, spec TEXT NOT NULL,
                         effective INTEGER NOT NULL DEFAULT 0, receipt TEXT);
+                    CREATE TABLE IF NOT EXISTS partial_results(
+                        attempt INTEGER PRIMARY KEY REFERENCES attempts(id),
+                        denied_tools TEXT NOT NULL, partial_answer TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS requests(problem TEXT PRIMARY KEY, kind TEXT NOT NULL,
                         requested REAL NOT NULL, scope TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS support(problem TEXT PRIMARY KEY, thread TEXT UNIQUE,
@@ -311,8 +314,35 @@ class Ledger:
             return None
         run = db.execute("SELECT * FROM runs WHERE attempt=?", (row["id"],)).fetchone()
         # Before selections existed the only launcher was Codex Astra max.
-        return dict(row, assignment=json.loads(run["spec"]) if run else dict(DEFAULT),
+        return dict(row, **Ledger._partial(db, row), assignment=json.loads(run["spec"]) if run else dict(DEFAULT),
                     effective=bool(run and run["effective"]), legacy=not run)
+
+    @staticmethod
+    def _partial(db, row):
+        if row["state"] != "blocked" or not row["verified"]:
+            return {}
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='partial_results'").fetchone():
+            return {}
+        result = db.execute("SELECT denied_tools,partial_answer FROM partial_results WHERE attempt=?",
+                            (row["id"],)).fetchone()
+        return dict(denied_tools=json.loads(result[0]), partial_answer=result[1]) if result else {}
+
+    @staticmethod
+    def _save_partial(db, attempt, denied_tools, partial_answer):
+        require(isinstance(denied_tools, list) and all(isinstance(t, str) for t in denied_tools))
+        require(isinstance(partial_answer, str))
+        return db.execute("INSERT OR IGNORE INTO partial_results VALUES (?,?,?)",
+                          (attempt, json.dumps(denied_tools), partial_answer)).rowcount == 1
+
+    def backfill_partial(self, attempt, chat, turn, receipt, denied_tools, partial_answer):
+        """Attach recovered evidence once, without changing the attempt or its workflow."""
+        with self.db(True) as db:
+            row = db.execute("""SELECT r.spec FROM attempts a JOIN runs r ON r.attempt=a.id
+                WHERE a.id=? AND a.chat=? AND a.turn=? AND r.receipt=?
+                AND a.state='blocked' AND a.verified IS NOT NULL""", (attempt, chat, turn, receipt)).fetchone()
+            if not row or not receipt or json.loads(row["spec"])["provider"] != "claude":
+                return False
+            return self._save_partial(db, attempt, denied_tools, partial_answer)
 
     @staticmethod
     def _support(db, pid):
@@ -443,7 +473,7 @@ class Ledger:
                 i.planning,i.base,i.changed FROM attempts a LEFT JOIN runs r ON r.attempt=a.id
                 LEFT JOIN implementations i ON i.attempt=a.id WHERE problem=? AND a.id<? ORDER BY a.id""",
                 (pid,job["id"])):
-            report = dict(attempt)
+            report = dict(attempt, **self._partial(db, attempt))
             if report["spec"]:
                 report["spec"] = json.loads(report["spec"])
             if report["id"] == job.get("approved_attempt"):
@@ -795,7 +825,8 @@ class Ledger:
         db.execute("INSERT INTO runs(attempt,spec) VALUES (?,?)", (entry.lastrowid, json.dumps(spec)))
         return entry.lastrowid
 
-    def update(self, job, state, *, chat=None, turn=None, note="", verified=False, receipt=None):
+    def update(self, job, state, *, chat=None, turn=None, note="", verified=False, receipt=None,
+               denied_tools=None, partial_answer=None):
         require(state in UNCERTAIN + FINAL)
         require(chat is None or valid_uuid(chat))
         now = time.time()
@@ -833,6 +864,9 @@ class Ledger:
                 db.execute("UPDATE runs SET effective=1,receipt=coalesce(?,receipt) WHERE attempt=?",
                            (receipt,job["id"]))
             previous = turn or last["turn"]
+            if denied_tools is not None or partial_answer is not None:
+                require(state == "blocked" and verified and previous and job["assignment"]["provider"] == "claude")
+                self._save_partial(db, job["id"], denied_tools, partial_answer)
             follow = False
             if (job.get("workflow") == planning.WORKFLOW and job["action"] in planning.LAUNCHES
                     and state == "completed" and verified and note.strip() and last["chat"] and previous):
