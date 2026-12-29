@@ -1,0 +1,183 @@
+"""Optional browser regressions with a disposable personal ledger and offline providers."""
+from contextlib import contextmanager
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase, main
+
+from playwright.sync_api import sync_playwright, expect
+
+from ledger import Ledger
+import planning
+import refresh
+from test_center import CHAT, local_server, sample
+from test_refresh import issue, pr
+
+
+@contextmanager
+def panel(root):
+    with local_server(root, False, interactive=True) as http, sync_playwright() as pw:
+        browser = pw.chromium.launch(chromium_sandbox=True)
+        try:
+            page = browser.new_page(viewport={"width":1440, "height":960})
+            origin = f"http://127.0.0.1:{http.server_port}"
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            def local_only(route):
+                if route.request.url.startswith(origin + "/"):
+                    route.continue_()
+                else:
+                    errors.append(route.request.url)
+                    route.abort()
+            page.route("**/*",local_only)
+            page.goto(origin)
+            expect(page.locator("#board")).to_be_visible()
+            yield page
+            if errors:
+                raise AssertionError(errors)
+        finally:
+            browser.close()
+
+
+DIAGNOSIS = """**Hechos** El lote `ventas` llegó incompleto.
+
+- Verificar la entrada.
+- Comparar los totales.
+
+```mermaid
+flowchart LR
+  A[Entrada] --> B{Validación}
+  B --> C[Publicación]
+```
+
+```sql
+SELECT COUNT(*) FROM ventas;
+```"""
+
+
+def investigate(root):
+    store = Ledger(root/"personal",allowed={("staging","sample_0")})
+    pid = store.observe(sample(title="Facturas · Validación del lote",evidence="Faltan **dos columnas**."))
+    job = store.request(pid,1,"investigate",None,workflow=planning.WORKFLOW)
+    store.update(job,"running",chat=CHAT,turn="one")
+    plan = store.update(job,"completed",verified=True,note=DIAGNOSIS)
+    store.update(plan,"running",turn="two")
+    proposal = dict(objetivo="Detectar entradas **incompletas**.",pasos=["Verificar la estructura."],
+                    validacion="```python\nif missing:\n\treturn False\n```", riesgos="Mantener el lote anterior.")
+    store.update(plan,"completed",verified=True,note=json.dumps(proposal))
+
+
+def populate(root):
+    cases = [issue(id=f"DEMO-{i}",url=f"https://linear.app/demo/issue/DEMO-{i}",state=state)
+             for i,state in enumerate(["blocked","in_progress","review","stakeholder_review","backlog","ready_to_start"],1)]
+    refresh.reconcile(dict(sources={"linear":"ok","github":"ok"},events=cases+[pr()]),root/"personal",apply=True)
+
+
+class BrowserTest(TestCase):
+    def setUp(self):
+        temp=TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name)
+
+    def test_investigation_plan_history_and_safe_markdown_editor(self):
+        investigate(self.root)
+        with panel(self.root) as page:
+            expect(page.locator(".flow .md strong").first).to_have_text("Hechos")
+            expect(page.locator(".flow .md ul li")).to_have_count(2)
+            expect(page.locator(".flow .md-diagram img")).to_be_visible(timeout=10000)
+            self.assertTrue(page.locator(".flow .md-diagram img").evaluate(
+                "img=>img.naturalWidth>0 && img.width<=img.parentElement.clientWidth"))
+            expect(page.locator(".flow .md-code .hljs-keyword").first).to_have_text("SELECT")
+            expect(page.locator(".flow .md-code").last.locator(".hljs-keyword").first).to_have_text("if")
+            page.locator("[data-chat]").first.click()
+            expect(page.locator("dialog .md-diagram img")).to_be_visible()
+            page.keyboard.press("Escape")
+            page.set_viewport_size({"width":390,"height":844})
+            page.locator("[data-case]").first.click()
+            page.locator("[data-edit-summary]").click()
+            body = ('**Corte**\n\n|Origen|Total|\n|---|---:|\n|`lote`|3|\n\n'
+                    '<button data-action="restart">Texto</button>\n\n[enlace](javascript:alert(1))\n\n'
+                    '![imagen](https://invalid.example/pixel)\n\n```mermaid\ninvalid\n```')
+            page.locator('[name="problem"]').fill(body)
+            page.locator('[name="note"]').fill("[Ticket](https://linear.app/demo/issue/DEMO-1)")
+            page.locator(".editor-tabs button").last.click()
+            expect(page.locator(".preview .md-diagram[data-rendered=error] pre")).to_have_text("invalid")
+            expect(page.locator(".preview table td code")).to_have_text("lote")
+            page.locator(".summary-form [type=submit]").click()
+            expect(page.locator("dialog")).not_to_be_visible()
+            page.reload()
+            page.locator("[data-case]").first.click()
+            expect(page.locator(".overview strong")).to_have_text("Corte")
+            expect(page.locator(".overview [data-action], .overview a, .overview img")).to_have_count(0)
+            expect(page.locator(".overview [data-image]")).to_have_count(1)
+            expect(page.locator(".event .md a")).to_have_attribute("rel","noopener noreferrer")
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+
+    def test_html_script_preview_has_no_panel_access_and_comments_require_exact_review(self):
+        from unittest.mock import patch
+        sent=[]
+        @contextmanager
+        def connect(service, url):
+            yield "@test", "1", "42", lambda text: sent.append(text) or url+"#issuecomment-1"
+        evidence = """<p id="result">Inicio</p>
+<script>
+try { parent.document.body.id='wrong'; }
+catch { document.getElementById('result').textContent='Aislado'; }
+</script>"""
+        store=Ledger(self.root/"personal")
+        store.observe(sample(evidence=evidence, links={"PR":"https://github.com/demo/repo/pull/3"}))
+        with patch("comments.connection",connect), panel(self.root) as page:
+            page.locator("#detail button[data-preview]").first.click()
+            expect(page.frame_locator(".active-preview").locator("#result")).to_have_text("Aislado")
+            self.assertFalse(page.locator("body").get_attribute("id"))
+            page.locator('[data-comment="GitHub"]').click()
+            editor=page.locator("dialog textarea")
+            editor.fill("<b>First</b>")
+            page.locator("dialog [type=submit]").click()
+            expect(page.locator("dialog [role=status]")).to_contain_text("@test")
+            editor.fill("Reviewed")
+            page.locator("dialog [type=submit]").click()
+            expect(page.locator("dialog [role=status]")).to_contain_text("@test")
+            self.assertEqual(sent,[])
+            page.locator("dialog [type=submit]").click()
+            expect(page.locator("dialog .comment-form a")).to_have_attribute("href","https://github.com/demo/repo/pull/3#issuecomment-1")
+            self.assertEqual(sent,["Reviewed"])
+
+    def test_reviewed_local_plan_executes_on_mobile_and_shows_the_result(self):
+        from unittest.mock import patch
+        from test_implementation import setup, profile, respond
+        setup(self.root)
+        with patch("server.Center.refresh_codex",profile), patch("codex_local.run",side_effect=respond), panel(self.root) as page:
+            page.set_viewport_size({"width":390,"height":844})
+            page.locator("[data-case]").first.click()
+            page.locator('[data-action="investigate"]').click()
+            page.locator("[data-authorize]").click(timeout=12000)
+            expect(page.locator("dialog")).to_contain_text(CHAT)
+            page.locator("#confirm").click()
+            expect(page.locator(".flow .result")).to_have_text("Local", timeout=10000)
+            expect(page.locator(".row-stage").first).to_contain_text("Review")
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+
+    def test_linear_selection_leaves_pull_requests_visible(self):
+        populate(self.root)
+        with panel(self.root) as page:
+            page.locator('[data-view="2"]').click()
+            rows = page.locator("[data-case]")
+            expect(rows).to_have_count(5)
+            for number in (1,2,3,4):
+                expect(rows.filter(has_text=f"DEMO-{number}")).to_have_count(1)
+            page.locator("#linearFilter").click()
+            page.locator("[data-preset=none]").click()
+            page.get_by_role("checkbox",name="Backlog").check()
+            page.locator("[data-apply-linear]").click()
+            expect(rows).to_have_count(2)
+            expect(rows.filter(has_text="DEMO-5")).to_have_count(1)
+            expect(rows.filter(has_text="demo/repo")).to_have_count(1)
+            page.locator("#linearFilter").click()
+            page.locator("[data-preset=all]").click()
+            page.locator("[data-apply-linear]").click()
+            expect(rows).to_have_count(7)
+
+
+if __name__=="__main__":
+    main()

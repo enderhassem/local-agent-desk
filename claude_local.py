@@ -1,0 +1,450 @@
+"""One Claude Code process per turn. Work uses the native login or an explicit API workspace."""
+from contextlib import contextmanager, nullcontext
+from datetime import datetime
+import fcntl
+import hashlib
+from http.client import HTTPSConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+import planning
+from pathlib import Path
+import pwd
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+from codex_local import Blocked, DEMO_ANSWER, RULES, workflow
+from providers import SUPPORTED, claude_catalog, validate_choice
+from snapshots import matches, valid_uuid
+
+BINARY = Path.home() / ".local/bin/claude"
+TIMEOUT = 90
+FIXTURE = "Respuesta de prueba de Claude. " + DEMO_ANSWER
+
+
+def models(fetch):
+    offered = {}
+    seen = set()
+    path = "/v1/models?limit=100"
+    while True:
+        page = fetch("GET", path)
+        if not isinstance(page.get("data"), list):
+            raise Blocked("No se pudo leer el catálogo de Claude.")
+        for item in page["data"]:
+            model = item.get("id")
+            if not isinstance(model, str) or item.get("lifecycle", "active") not in ("active", "deprecated"):
+                continue
+            if "line" in item and (item["line"] not in ("opus", "sonnet")
+                                   or not model.startswith("claude-" + item["line"] + "-")):
+                continue
+            capabilities = item.get("capabilities") or {}
+            levels = capabilities.get("effort") or {}
+            adaptive = (capabilities.get("thinking") or {}).get("types", {}).get("adaptive", {})
+            if levels.get("supported") is True and adaptive.get("supported", True) is True:
+                offered[model] = [k for k,v in levels.items() if isinstance(v,dict) and v.get("supported") is True]
+        if page.get("has_more") is False:
+            return claude_catalog(offered)
+        cursor = page.get("last_id")
+        if (page.get("has_more") is not True or not matches(r"[A-Za-z0-9_.-]{1,128}", cursor)
+                or cursor in seen or len(seen) >= 20):
+            raise Blocked("Paginación inválida del catálogo de Claude.")
+        seen.add(cursor)
+        path = "/v1/models?limit=100&after_id=" + cursor
+
+
+class Workspace:
+    """Opt-in, foreground only. The operator must verify the existing key's workspace in Console."""
+    def __init__(self, workspace):
+        if not (matches(r"wrkspc_[A-Za-z0-9]{6,80}", workspace) and sys.stdin.isatty() and sys.stdout.isatty()
+                and os.environ.get("ANTHROPIC_API_KEY")):
+            raise Blocked("Claude requiere Terminal, un espacio aprobado y una credencial de API dedicada.")
+        print("Confirma en Claude Console que la clave de este proceso pertenece solo al espacio aprobado.")
+        print("Solo si verificaste su alcance y la autorización de datos, escribe AUTORIZO seguido del ID del espacio.")
+        if input().strip() != "AUTORIZO " + workspace:
+            raise Blocked("Claude sigue bloqueado.")
+        self.identity = hashlib.sha256(workspace.encode()).hexdigest()
+
+    def _fetch(self, method, path, body=None):
+        conn = HTTPSConnection("api.anthropic.com", timeout=35)
+        try:
+            conn.request(method, path, json.dumps(body).encode() if body else None,
+                         {"anthropic-version":"2023-06-01","content-type":"application/json",
+                          "x-api-key":os.environ["ANTHROPIC_API_KEY"]})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise Blocked("Anthropic no confirmó el acceso. Sin sustitución de modelo.")
+            return json.loads(response.read(1000000))
+        finally:
+            conn.close()
+
+    def catalog(self):
+        return models(self._fetch)
+
+    def answer(self, spec, prompt, previous):
+        # Rebuild the body. No CLI headers, local paths, transcript, raw case or tools are forwarded.
+        messages = []
+        if previous:
+            messages.extend([dict(role="user",content="Evaluación previa de la misma señal."),
+                             dict(role="assistant",content=previous)])
+        messages.append(dict(role="user",content=prompt))
+        result = self._fetch("POST", "/v1/messages", dict(model=spec["model"], max_tokens=1800,
+                             system=RULES, messages=messages, output_config={"effort":spec["effort"]},
+                             thinking={"type":"adaptive"}))
+        if (result.get("model") != spec["model"] or result.get("stop_reason") != "end_turn"
+                or any(i["type"] not in ("text","thinking","redacted_thinking") for i in result["content"])):
+            raise Blocked("Anthropic no confirmó el modelo o el resultado.")
+        return "\n".join(i["text"] for i in result["content"] if i["type"] == "text")[:4000]
+
+
+def ensure_local_cli(project=False):
+    managed = Path("/Library/Application Support/ClaudeCode")
+    if not BINARY.is_file():
+        raise Blocked("Claude Code no está instalado en la ruta local.")
+    if not project and any((managed / p).exists() for p in ("managed-settings.json","managed-settings.d","managed-mcp.json")):
+        raise Blocked("Hace falta revisar las políticas administradas de Claude.")
+
+
+def cli_environment():
+    # Never inherit API keys, gateways, SDK auth overrides or editor integration variables.
+    return dict(HOME=str(Path.home()), PATH="/usr/bin:/bin", CLAUDE_CODE_SAFE_MODE="1",
+                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1",
+                ANTHROPIC_MAX_RETRIES="0")
+
+
+class ClaudeCode:
+    """The CLI authenticates the selected turn. No account or organization lookup."""
+    identity = "cli-local"
+
+    @staticmethod
+    def catalog():
+        # Installation does not prove access. Check the actual model in the result.
+        return SUPPORTED["claude"]
+
+
+def refusal(events, stderr):
+    """Map explicit CLI refusals to safe messages. Never persist raw provider errors."""
+    if any(e.get("type") == "result" and e.get("is_error") is False for e in events):
+        return None
+    reasons = [stderr.decode(errors="replace")[:4096]]
+    for e in events:
+        if e.get("type") == "result" and e.get("is_error"):
+            reasons.append(str(e.get("result", "")))
+        if e.get("type") == "assistant" and e.get("error"):
+            reasons.append(str(e["error"]))
+    error = " ".join(reasons).lower()
+    if any(s in error for s in ("not logged in","authentication_failed","authentication_error",
+                                "invalid api key","please run /login","oauth token has expired")):
+        return "Claude Code rechazó el inicio de sesión. Abre Claude Code en el Mac y usa /login."
+    if any(s in error for s in ("model_not_found","model not found","issue with the selected model",
+                                "do not have access to the model","invalid model","unsupported model")):
+        return "Claude Code no admite ese modelo en tu cuenta. Selecciona otro modelo."
+    if any(s in error for s in ("rate_limit","rate limit","usage limit","hit your limit")):
+        return "Claude Code alcanzó el límite de uso de tu cuenta."
+    if "unknown option" in error or "invalid option" in error:
+        return "La versión de Claude Code instalada no acepta las opciones del panel."
+
+
+class Turn(BaseHTTPRequestHandler):
+    """Single-use Messages transport. Nothing supplied to this endpoint becomes provider input."""
+    def log_message(self, *args):
+        pass
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(3)
+
+    def do_POST(self):
+        s = self.server
+        if (self.path.split("?")[0] != "/v1/messages" or s.used or
+                self.headers.get("x-api-key") != s.secret or self.headers.get("Origin")):
+            return self.send_error(403)
+        s.used = True
+        try:
+            length = int(self.headers["Content-Length"])
+            if not 0 < length < 1000000:
+                return self.send_error(400)
+            data = json.loads(self.rfile.read(length))
+            if (data.get("model") != s.spec["model"] or data.get("output_config",{}).get("effort") != s.spec["effort"]
+                    or data.get("tools") or not s.current()):
+                return self.send_error(409)
+            s.text = s.answer()
+            if not s.text:
+                return self.send_error(409)
+        except Exception:
+            return self.send_error(409)
+        msg = dict(id="msg_"+uuid.uuid4().hex, type="message", role="assistant", model=s.spec["model"],
+                   content=[],stop_reason=None,stop_sequence=None,usage=dict(input_tokens=0,output_tokens=0))
+        events = [
+            ("message_start",dict(message=msg)),
+            ("content_block_start",dict(index=0,content_block=dict(type="text",text=""))),
+            ("content_block_delta",dict(index=0,delta=dict(type="text_delta",text=s.text))),
+            ("content_block_stop",dict(index=0)),
+            ("message_delta",dict(delta=dict(stop_reason="end_turn",stop_sequence=None),usage=dict(output_tokens=1))),
+            ("message_stop",{})]
+        self.send_response(200)
+        self.send_header("Content-Type","text/event-stream")
+        self.end_headers()
+        for name,obj in events:
+            self.wfile.write(("event: "+name+"\ndata: "+json.dumps(dict(type=name,**obj))+"\n\n").encode())
+
+
+@contextmanager
+def isolated(root, chat, project=False):
+    ensure_local_cli(project)
+    if not valid_uuid(chat):
+        raise Blocked("El ID de Claude no es válido.")
+    directory = root/"claude"/chat
+    work = directory/"work"
+    if any(p.is_symlink() for p in (root,root/"claude",directory,work,directory/"profile",directory/"lock")):
+        raise Blocked("Se requiere un perfil aislado de Claude.")
+    directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    work.mkdir(mode=0o700,exist_ok=True)
+    if any(work.iterdir()):
+        raise Blocked("El directorio de trabajo debe estar vacío.")
+    with (directory/"lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield directory
+
+
+def transcript(directory, chat, native=False, repo=None):
+    if not valid_uuid(chat):
+        raise Blocked("El ID de Claude no es válido.")
+    if native:
+        # A chat created before project access keeps its original transcript on resume.
+        profile = Path.home()/".claude"
+        paths = []
+        for cwd in ([Path(repo), directory/"work"] if repo else [directory/"work"]):
+            project = re.sub(r"[^a-zA-Z0-9]", "-", str(cwd.resolve()))
+            if len(project) > 200:
+                project = project[:200]+"*"
+            paths.extend((profile/"projects").glob(project+"/"+chat+".jsonl"))
+    else:
+        profile = directory/"profile"
+        paths = list((profile/"projects").glob("*/"+chat+".jsonl"))
+    if (len(paths) != 1 or not paths[0].is_file() or paths[0].is_symlink()
+            or paths[0].parent.is_symlink() or profile.is_symlink() or profile.resolve() not in paths[0].resolve().parents):
+        raise Blocked("Claude no confirmó el ID.")
+    return paths[0]
+
+
+def readback(directory, chat, turn, spec, receipt=None, native=False, repo=None):
+    path = transcript(directory,chat,native,repo)
+    # Tool results can make a long-lived transcript large. Keep only the last message.
+    digest, last = hashlib.sha256(), None
+    with path.open("rb") as lines:
+        for line in lines:
+            digest.update(line)
+            if line.strip():
+                obj = json.loads(line)
+                if obj.get("type") in ("assistant","user"):
+                    last = obj
+    checksum = digest.hexdigest()
+    if (not turn or not last or last.get("sessionId") != chat
+            or last.get("uuid") != turn or last["type"] != "assistant"
+            or last["message"].get("model") != spec["model"] or (receipt and receipt != checksum)):
+        raise Blocked("No coincide el último turno de Claude.")
+    return checksum
+
+
+def previous_turn(store, job):
+    with store.db() as db:
+        return db.execute("""SELECT runs.receipt,attempts.note FROM runs JOIN attempts ON runs.attempt=attempts.id
+                             WHERE problem=? AND chat=? AND turn=? AND verified IS NOT NULL""",
+                          (job["problem"],job["chat"],job.get("previous") or job.get("turn"))).fetchone()
+
+
+def workspace(store):
+    if store.demo:
+        return "demo"
+    if not store.claude:
+        raise Blocked("No hay un espacio autorizado.")
+    return store.claude.identity
+
+
+def verify(store, job):
+    try:
+        repo = job.get("repo")
+        with isolated(store.root,job["chat"],bool(repo)) as directory:
+            row = previous_turn(store,job)
+            if not row or not row["receipt"]:
+                raise Blocked()
+            identity, checksum = row["receipt"].split(":")
+            readback(directory,job["chat"],job["turn"],job["assignment"],checksum,identity.startswith("cli-"),repo)
+    except Exception:
+        raise Blocked("No se pudo confirmar el hilo de Claude. No se envió un mensaje.") from None
+
+def inspect(store, job):
+    verify(store,job)
+    store.update(job,job["state"],note=job["note"],verified=True)
+
+
+def command(directory, spec, chat, resume, service):
+    env = cli_environment()
+    flags = ["--restricted","--no-chrome","--disable-slash-commands","--prompt-suggestions","false"]
+    if service is not None:
+        env.update(HOME=str(directory),CLAUDE_CONFIG_DIR=str(directory/"profile"),
+                   ANTHROPIC_BASE_URL=f"http://127.0.0.1:{service.server_port}", ANTHROPIC_API_KEY=service.secret)
+        flags = ["--bare"]
+    else:
+        # Native Claude Code uses USER to find its macOS login, even in safe mode.
+        env["USER"] = pwd.getpwuid(os.getuid()).pw_name
+    args = [str(BINARY),*flags,"--safe-mode","--print","--tools","","--strict-mcp-config",
+            "--mcp-config",'{"mcpServers":{}}',"--permission-mode","dontAsk","--permission-prompts","none",
+            "--setting-sources","","--model",spec["model"],"--effort",spec["effort"],
+            "--output-format","stream-json","--verbose","--max-turns","1","--system-prompt",RULES,
+            "--resume" if resume else "--session-id",chat]
+    if not resume:
+        args += ["--name",datetime.now().strftime("%Y-%m-%d %H:%M: Guardia")]
+    return args, env
+
+
+def project_command(directory, repo, spec, chat, resume, implement):
+    # Use the local CLI's profile, settings, skills, MCP servers and permission rules.
+    # A headless turn cannot approve a new permission prompt on the user's behalf.
+    # --print otherwise auto-starts project .mcp.json, even from an untrusted PR.
+    mode = "acceptEdits" if implement else "plan"
+    args = [str(BINARY), "--print", "--output-format","stream-json", "--verbose",
+            "--setting-sources","user",
+            "--model",spec["model"], "--effort",spec["effort"], "--permission-mode",mode,
+            "--permission-prompts","none", "--prompt-suggestions","false",
+            "--system-prompt-snapshot","off"]
+    if resume:
+        args += ["--resume",str(transcript(directory,chat,True,repo))]
+    else:
+        args += ["--session-id",chat, "--name",datetime.now().strftime("%Y-%m-%d %H:%M: Guardia")]
+    # Let Claude authenticate itself. Do not inherit a server API key or endpoint override.
+    env = {key:os.environ[key] for key in ("HOME","LANG","TMPDIR","SSH_AUTH_SOCK") if key in os.environ}
+    env["USER"] = pwd.getpwuid(os.getuid()).pw_name
+    env["PATH"] = os.pathsep.join([os.environ.get("PATH",os.defpath), str(BINARY.parent),
+                                   "/opt/homebrew/bin","/usr/local/bin"])
+    env["DISABLE_AUTOUPDATER"] = "1"
+    return args, env
+
+
+def run(store, job, stop):
+    started = False
+    checking_history = False
+    try:
+        spec = validate_choice(job["assignment"], store.catalog)
+        if spec["provider"] != "claude":
+            raise Blocked("Proveedor incorrecto.")
+        if not store.demo:
+            if not store.claude:
+                raise Blocked("Falta autorizar Claude.")
+            validate_choice(spec, {"claude":store.claude.catalog()})
+        is_plan, implement = job["action"] == "plan", job["action"] == "implement"
+        if (is_plan or implement) and (not job["chat"] or not job.get("previous")):
+            raise Blocked("Falta el chat verificado de la investigación.")
+        chat = job["chat"] or str(uuid.uuid4())
+        native = isinstance(store.claude, ClaudeCode) and not store.demo
+        repo = Path(job["repo"]) if native and store.interactive and job.get("repo") else None
+        if repo and (not repo.is_absolute() or not repo.is_dir() or repo.is_symlink()):
+            raise Blocked("El repositorio local no está disponible.")
+        if implement and (not repo or not isinstance(job.get("plan"),dict)):
+            raise Blocked("Falta el repositorio o el plan autorizado para Claude Code.")
+        transport = nullcontext() if native else HTTPServer(("127.0.0.1",0),Turn)
+        with isolated(store.root,chat,bool(repo)) as directory, transport as service:
+            previous = None
+            if job["chat"]:
+                checking_history = True
+                prior = previous_turn(store,job)
+                if not prior or not prior["receipt"]:
+                    raise Blocked("No se puede acreditar el turno anterior.")
+                identity, checksum = prior["receipt"].split(":")
+                if identity != workspace(store):
+                    raise Blocked("Cambió el espacio de Claude.")
+                readback(directory,chat,job["previous"],spec,checksum,native,repo)
+                checking_history = False
+                previous = prior["note"]
+            if repo:
+                prompt = planning.local_prompt(job)
+            else:
+                prompt = planning.PROMPT if is_plan else workflow(job["data"],store.demo)
+            def current():
+                return not stop.is_set() and store.still_current(job)
+            if service:
+                service.secret = secrets.token_urlsafe(32)
+                service.spec, service.text, service.used = spec, None, False
+                service.current = current
+                fixture = planning.DEMO_PLAN if is_plan else FIXTURE
+                service.answer = lambda: fixture if store.demo else store.claude.answer(spec,prompt,previous)
+            if repo:
+                args, env = project_command(directory,repo,spec,chat,bool(job["chat"]),implement)
+            else:
+                args, env = command(directory,spec,chat,bool(job["chat"]),service)
+            if not current():
+                raise Blocked("La observación cambió.")
+            if not job["chat"]:
+                store.update(job,"starting",chat=chat)
+            if service:
+                worker = threading.Thread(target=service.serve_forever,args=(.05,),daemon=True)
+                worker.start()
+            try:
+                with subprocess.Popen(args,cwd=repo or directory/"work",env=env,stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
+                    started = True
+                    store.update(job,"running")
+                    deadline = time.monotonic() + TIMEOUT
+                    payload = prompt.encode() if native or store.demo or is_plan else b"Evaluar la senal autorizada de este turno."
+                    while True:
+                        try:
+                            out,err = proc.communicate(payload, timeout=.2)
+                            break
+                        except subprocess.TimeoutExpired:
+                            payload = None
+                            if stop.is_set() or (not repo and time.monotonic() >= deadline):
+                                proc.terminate()  # Only the exact child owned by this turn.
+                                proc.communicate(timeout=5)
+                                if stop.is_set():
+                                    store.update(job,"cancelled",note="Se detuvo el proceso local de Claude.")
+                                    return
+                                raise TimeoutError()
+            finally:
+                if service:
+                    service.shutdown()
+                    worker.join()
+            events = [json.loads(line) for line in out.splitlines() if line.strip()]
+            if native and (proc.returncode or (events and events[-1].get("is_error"))):
+                message = refusal(events, err)
+                if message:
+                    store.update(job, "blocked", note=message)
+                    return
+            init = next((e for e in events if e.get("type")=="system" and e.get("subtype")=="init"), {})
+            assistant = next((e for e in reversed(events) if e.get("type")=="assistant"
+                              and not e.get("parent_tool_use_id")), {})
+            result = next((e for e in reversed(events) if e.get("type")=="result"), {})
+            answer = result.get("result") if native else service.text
+            if not repo and (init.get("tools") != [] or init.get("mcp_servers") != []
+                             or any(p.get("path") != "builtin" for p in init.get("plugins",[]))):
+                raise Blocked("Claude no confirmó el aislamiento del turno.")
+            if (proc.returncode or not isinstance(answer,str) or not answer.strip()
+                    or init.get("model") != spec["model"]
+                    or any(item.get("session_id") != chat for item in (init,assistant,result))
+                    or assistant.get("message",{}).get("model") != spec["model"]
+                    or result.get("type") != "result" or result.get("is_error") is not False
+                    or result.get("result") != answer or (not repo and result.get("permission_denials"))):
+                raise Blocked("Claude no confirmó la configuración o el resultado.")
+            if native and not repo and any(x.get("type") not in ("thinking","redacted_thinking","text")
+                              for e in events if e.get("type")=="assistant"
+                              for x in e["message"]["content"]):
+                raise Blocked("No se confirmó un turno de solo lectura en Claude Code.")
+            turn = assistant["uuid"]
+            if turn == job.get("previous"):
+                raise Blocked("Se esperaba un turno nuevo.")
+            receipt = workspace(store) + ":" + readback(directory,chat,turn,spec,native=native,repo=repo)
+            if repo and result.get("permission_denials"):
+                return store.update(job,"blocked",turn=turn,verified=True,receipt=receipt,
+                                    note="Claude Code denegó permisos de herramientas. Revisa el chat antes de continuar.")
+            return store.update(job,"completed",turn=turn,note=answer,verified=True,receipt=receipt)
+    except Blocked as exc:
+        store.update(job, "unknown" if started or checking_history else "blocked", note=str(exc))
+    except TimeoutError:
+        store.update(job, "unknown", note="Claude Code no confirmó el turno a tiempo. Se conserva el ID.")
+    except Exception:
+        store.update(job,"unknown" if started or checking_history else "blocked",
+                     note="Claude no confirmó el turno o el catálogo. No se repetirá automáticamente.")

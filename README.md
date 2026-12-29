@@ -1,0 +1,55 @@
+# Local Agent Desk
+
+A personal, loopback-only case dashboard for macOS with a Spanish interface. Track incidents, DAG runs, tickets, pull requests and agent turns. Investigate a case, review a plan, and explicitly authorize changes in a separate Git checkout. The dashboard uses the same local chat for all three turns.
+
+## Run locally
+
+Use Python 3.9 or later, Git, and a signed-in Codex CLI or Claude Code installation. The server uses the Python standard library. Frontend dependencies and their licenses are included in [web/vendor](web/vendor/sources.json).
+
+```sh
+python3 -B server.py --repo /absolute/path/to/your/repository --open
+```
+
+Open [the dashboard](http://127.0.0.1:8765/) on the same computer. An empty installation starts with no cases. Use **Registrar fallo** to record a DAG failure or import snapshots from your own monitoring client. See [example.json](example.json) for synthetic inputs.
+
+```sh
+python3 -B refresh.py --example
+python3 -B refresh.py --dry-run < example.json
+```
+
+To store your own batch locally, use `python3 -B refresh.py --apply < my-cases.json`. Imports do not start agents. Calendar groups use UTC−6. Linear filters start with Blocked, In Progress, In Review and Stakeholder Review.
+
+## Configure repositories
+
+For a persistent launch configuration, save a private file in `.control/personal/repositories.json` and start with `python3 -B server.py --work --open`.
+
+```json
+{"default":"~/projects/example", "github":["example-owner/example"]}
+```
+
+The first investigation creates a shallow Git checkout under `.control/personal/repos/<case-id>`. DAGs and tickets use the committed HEAD of the configured local source. Pull requests use the listed GitHub repositories and require Git read access and a matching PR head SHA. Uncommitted work and installed dependencies are not copied. Keep the checkout for follow-up turns. Without a configured repository, the limited launcher can record decisions but cannot implement them.
+
+## Work with a case
+
+1. Select an available model and reasoning effort. **Investigar y planificar** starts an investigation and a second turn for a structured plan. These consume provider quota. Provider availability depends on your CLI version and account. The reference catalog lives in [providers.py](providers.py).
+2. In **Necesita decisión**, read the plan and verify its scope and checkout. **Autorizar e implementar** asks for confirmation and starts a third turn in that chat with local editing enabled.
+3. Review the files and tests. A completed turn with Git changes moves to **Review**. Only an explicit validation snapshot confirms recovery. No automatic publish, merge or deploy.
+4. Where the case has linked destinations, draft a comment, verify the account, destination and literal text, and confirm the send separately. GitHub uses the authenticated `gh` CLI. Slack and Linear require compatible servers named `slack` and `linear` in the local Codex MCP configuration. Check the service if a send cannot be confirmed. No automatic retry.
+
+The SQLite ledger reserves at most five concurrent or uncertain jobs. Restarting never starts old work. Chat continuation has no panel time limit, but depends on provider retention, matching identity and a verified inactive turn. External monitor chats are observational.
+
+## Trust boundary
+
+- The dashboard listens on IPv4 loopback without a password. Any local process that can connect to the port may access it. Use a trusted, single-user machine. Do not expose it on a network or through a tunnel.
+- Use only trusted repositories and CLI profiles. Native agent mode uses local shell tools and configured MCPs. Agents may send case identifiers, links, repository contents and tool results to their provider. Shell restrictions do not constrain remote MCP permissions. Some interactive permission requests stop a headless job.
+- Keep `.control/`, local profiles, transcripts, private settings, credentials, and any real case files out of Git. The local database has no additional encryption.
+- Markdown, highlighted code and Mermaid render locally. Launch HTML or inline JavaScript only after reading it. Scripts run in an isolated frame. Loading a remote image contacts that server.
+
+## Development
+
+```sh
+python3 -B -m unittest discover -s tests -v
+PYTHONPATH=. python3 -B tests/browser.py -v
+```
+
+CLI integration tests require compatible CLI installations. The optional browser suite uses Playwright for Python with Chromium. Tests use disposable data, local transports and synthetic providers. They do not verify live permissions for external writes.

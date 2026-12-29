@@ -1,0 +1,47 @@
+.md { line-height: 1.6; min-width: 0; white-space: normal; overflow-wrap: anywhere }
+.md :is(h1,h2,h3,h4,h5,h6) { color: var(--ink); line-height: 1.36; letter-spacing: -.015em; margin: 1em 0 .45em; font-size: 1.06em }
+.md h1 { font-size: 1.24em }
+.md h2 { font-size: 1.14em }
+.md p, .md li > p { font-size: inherit; color: inherit; white-space: normal; margin: .6em 0 }
+.md ul, .md ol { margin: .5em 0 .7em; padding-left: 1.55em }
+.md li + li { margin-top: .32em }
+.md li::marker { color: #5276b9 }
+.md > :first-child { margin-top: 0 }
+.md > :last-child { margin-bottom: 0 }
+.md strong { font-weight: 650; color: var(--ink) }
+.md blockquote { border-left: 3px solid #8caeec; padding: 2px 12px; margin: .7em 0; color: #485e80; background: #f5f8fe }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 1em 0 }
+.md a { text-decoration: underline; text-underline-offset: 2px }
+.md table { display: block; max-width: 100%; overflow: auto; border-collapse: collapse; margin-block: .7em; font-size: .95em }
+.md th, .md td { padding: 6px 9px; border: 1px solid #dbe4ef; min-width: 76px; vertical-align: top; text-align: left }
+.md th { background: #eff4fc; color: #213c66 }
+.md .align-right { text-align: right }
+.md .align-center { text-align: center }
+:is(.md, .excerpt, .row-top, .detail-head h2, dialog p) :not(pre) > code,
+:is(.md, .excerpt, .detail-head h2, dialog p) > code {
+  color: #244478; background: #eaf0f9; border: 1px solid #dae4f5; padding: 1px 4px;
+  border-radius: 4px; font-size: .91em; box-decoration-break: clone; -webkit-box-decoration-break: clone;
+}
+.flow > .md, .attempt > .md, .preview .md { margin: 5px 0 14px }
+.summary-line > .md:has(> p:only-child), .summary-line > .md > p:only-child { display: inline }
+.md-code, .md-diagram { margin: 12px 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; max-width:100% }
+.md-code { border-color: #1d2c45; background: #101c30 }
+.md-code figcaption, .md-diagram figcaption {
+  padding: 6px 12px; font-size: 11px; line-height: 1.45; font-weight: 600; letter-spacing: .05em;
+  background: #1b2b46; color: #d6e4ff; text-transform: uppercase;
+}
+.md-code pre, .md-diagram pre, .md-code pre code.hljs { background: none; margin: 0; padding: 0; white-space: pre; word-break: normal; overflow-wrap: normal; tab-size: 2 }
+.md-code pre code.hljs, .md-diagram pre { display: block; padding: 12px; overflow-x: auto; font-size: 12px; line-height: 1.6 }
+.md-diagram { background: white }
+.md-diagram figcaption, .md-diagram summary { background: #f4f7fc; color: #435b7d }
+.md-diagram > div { overflow-x: auto; padding: 10px }
+.md-diagram img { display: block; margin: auto; height: auto; max-width:100% }
+.md-diagram .expanded img { max-width:none; min-width:125% }
+.md-diagram figcaption { display: flex; align-items:center; justify-content:space-between }
+.md-diagram figcaption button { color:var(--blue); font-size:12px; min-height:24px; padding-inline:3px }
+.md-diagram .diagram-source > summary { padding: 7px 12px; font-size: 12px; color: var(--blue) }
+.md-diagram[data-rendered=error] figcaption { color: #9c4f0c; background: #fff4df }
+.md-diagram[data-rendered=pending] pre { color: var(--muted) }
+.md .media-action { margin:5px 8px 5px 0; padding:6px 9px; border:1px solid #c3d5f3; border-radius:7px; color:#2151b3; background:#f1f6ff; font-size:13px; overflow-wrap:anywhere }
+.md .external { display:block; max-width:100%; max-height:440px; object-fit:contain }
+.md .active-preview { display:block; width:100%; height:240px; background:white; resize:vertical; border:1px solid var(--line); border-radius:10px }

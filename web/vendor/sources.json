@@ -1,0 +1,27 @@
+[
+  {
+    "package": "markdown-it@15.2.2",
+    "integrity": "sha512-pGN/uzpFJntXypDJ9SCeQaeDqppePXLyoXEjLWG1d0M5HEkMWCXyAG41SDoWZN80alIzb7HnbURo4ixRWiV32A==",
+    "files": {
+      "dist/browser/markdown-it.umd.min.js": "markdown-it.min.js",
+      "LICENSE": "markdown-it.LICENSE"
+    }
+  },
+  {
+    "package": "@highlightjs/cdn-assets@11.13.0",
+    "integrity": "sha512-MLjGCvvXhQmBPuCFA0UWl7FGwL8mAsHASG6XJ2PdEq2ZGy/bVwEZRejnUIWzvfbtxUFR0ULNYU0jaw6pHjYJPg==",
+    "files": {
+      "highlight.min.js": "highlight.min.js",
+      "styles/github-dark.min.css": "github-dark.min.css",
+      "LICENSE": "highlightjs.LICENSE"
+    }
+  },
+  {
+    "package": "mermaid@13.0.0",
+    "integrity": "sha512-0Uk8PJOpT+swi1Pl+tuja0rpeBFNpC8KXNQwFqyBvggxR3ywmM6fA4JJDSJCTjFvPHSjlly7dsuedjHZR4GGIQ==",
+    "files": {
+      "dist/mermaid.min.js": "mermaid.min.js",
+      "LICENSE": "mermaid.LICENSE"
+    }
+  }
+]

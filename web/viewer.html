@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Vista aislada</title>
+<script>
+"use strict";
+window.addEventListener("message", event => {
+  if (parent === window || event.source !== parent || typeof event.data !== "string") return;
+  document.open();
+  document.write('<!doctype html><meta charset="utf-8"><style>body{font:15px system-ui;color:#182f51;overflow-wrap:anywhere}</style><body>');
+  document.write(event.data);
+  document.close();
+}, {once:true});
+</script>

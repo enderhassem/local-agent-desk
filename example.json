@@ -1,0 +1,12 @@
+{
+  "sources": {"composer":"ok","github":"ok","slack":"ok","linear":"ok","pagerduty":"ok"},
+  "events": [
+    {"kind":"issue","source":"linear","observed_at":"2025-02-03T14:00:00Z","origin_at":"2025-01-27T18:43:00Z","id":"DEMO-1","assignee":"operator","state":"in_progress","url":"https://linear.app/example/issue/DEMO-1"},
+    {"kind":"pr","source":"github","observed_at":"2025-02-03T14:00:01Z","origin_at":"2025-01-31T15:02:00Z","repo":"example/demo","number":12,"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","state":"review","ci":"passed","ci_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://github.com/example/demo/pull/12","ci_url":"https://github.com/example/demo/actions/runs/100"},
+    {"kind":"review","source":"slack","observed_at":"2025-02-03T14:00:02Z","origin_at":"2025-02-01T19:30:00Z","repo":"example/demo","number":15,"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pr":"https://github.com/example/demo/pull/15","target":"pipeline","status":"requested","channel":"pipeline","pr_count":1,"slack":"https://example.slack.com/archives/C0000000/p1738588800123456"},
+    {"kind":"support","source":"slack","observed_at":"2025-02-03T14:00:03Z","origin_at":"2025-02-02T00:00:00.123456Z","channel":"support","slack":"https://example.slack.com/archives/C0000001/p1738454400123456","actionable":true,"queue":"pipeline","topic":"delayed_data","assignee":"unassigned"},
+    {"kind":"dag","source":"composer","observed_at":"2025-02-03T14:00:04Z","origin_at":"2025-02-03T13:40:00Z","env":"staging","dag":"example_dag","run":"scheduled__2025-02-01T00:00:00+00:00","task":"load","task_state":"failed","result":"pending","links":{"DAG":"https://example.composer.googleusercontent.com/dags/example_dag/grid"}},
+    {"kind":"pd","source":"pagerduty","observed_at":"2025-02-03T14:00:05Z","origin_at":"2025-02-03T13:42:00Z","id":"EXAMPLE1","state":"triggered","url":"https://example.pagerduty.com/incidents/EXAMPLE1"},
+    {"kind":"summary","key":"issue/DEMO-1","source":"linear","observed_at":"2025-02-03T14:05:00Z","fields":{"problem":"La carga se interrumpió y el informe aún muestra los totales de ayer.","status":"Se identificó un archivo incompleto.","blocked":"Falta el último lote.","waiting":"El proveedor enviará una copia completa.","remaining":"Verificar los totales antes de publicar.","parameters":[{"name":"Tamaño del lote","value":"500 facturas"}]},"events":[{"at":"2025-02-03T13:44:00Z","source":"linear","text":"Se acordó verificar los totales antes de publicar.","url":"https://linear.app/example/issue/DEMO-1"}]}
+  ]
+}
