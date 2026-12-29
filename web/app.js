@@ -36,8 +36,8 @@ const icon = name => `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" st
 document.querySelectorAll("[data-icon]").forEach(el => el.innerHTML = icon(el.dataset.icon));
 icons.support=icons.issue;
 const views = [["Guardia","radar"],["Necesita decisión","decision","Decisión"],["En progreso","working","En curso"],
-  ["Terminado","done","Listos"],["Nuevas","issue"],["Seguimiento","star","Seguidos"]];
-const FOLLOWING = 5;
+  ["Terminado","done","Listos"],["Nuevas","issue"],["Seguimiento","star","Seguidos"],["Reviews","pr"]];
+const FOLLOWING = 5, REVIEWS = 6;
 const kinds = {support:"Soporte",dag:"DAG", lag:"Atraso", pd:"PagerDuty", issue:"Ticket", pr:"Pull request"};
 const sources = {manual:"Registro manual",slack:"Slack",claude:"Claude",codex:"Codex",composer:"Composer", pagerduty:"PagerDuty", github:"GitHub", linear:"Linear", monitor:"Monitor", observer:"Observer", ci:"CI"};
 const stages = {detected:"Detectado", investigating:"Investigando", plan:"Plan", implementation:"Implementación", review:"Review", merge:"Merge", deploy:"Deploy", validated:"Validado"};
@@ -68,6 +68,7 @@ const caseTag = (c, current) => c.historical ? tag("history", c.status==="failed
   : c.workflow && c.scope.kind==="dag" && c.status==="failed" ? tag("failed", "DAG fallido")
   : c.status === "working" ? tag(current.state, current.label) : tag(c.status);
 const active = c => ["active","starting","running"].includes(c.chat?.state);
+const reviewing = c => ["starting","running"].includes(c.review?.history[0]?.state);
 const waiting = c => c.pending || c.claims?.some(s=>s.state==="blocked") || c.status === "decision";
 const needs = c => c.permission || waiting(c) || c.workflow?.state === "incomplete" || ["unknown","failed","blocked","cancelled"].includes(c.chat?.state);
 const checkName = attempt => attempt?.action?.startsWith("check_") ? stages[attempt.action.slice(6)] : "";
@@ -78,6 +79,7 @@ const stageLabel = c => atCutoff(c) ? "Etapa al corte" : ["decision","authorized
 function stageState(c) {
   if (c.permission) return "blocked";
   if (c.stage === "validated") return "validated";
+  if (reviewing(c) && phase(c)==="review") return "running";
   if (atCutoff(c) || c.support?.closed) return "unconfirmed";
   if (["authorized","review"].includes(c.workflow?.state)) return "pending";
   if (c.workflow?.state === "incomplete") return "blocked";
@@ -127,6 +129,7 @@ function followedCases(cases) {
   });
 }
 function inView(c, view) {
+  if (view === REVIEWS) return Boolean(c.review && (c.stage==="review" || reviewing(c)));
   if (view === 4) return isNew(c);
   if (view === 3) return c.stage === "validated";
   if (c.stage === "validated") return (view === 1 && needs(c)) || (view === 2 && active(c));
@@ -180,12 +183,12 @@ let data, view = 0, filter = "", selected, sending = false, loading = false, nex
 // Clear obsolete access links in tabs left open before the upgrade.
 sessionStorage.removeItem("panel");
 if (location.hash.startsWith("#key=")) history.replaceState(null, "", "/");
-let pendingChat = location.hash.startsWith("#chat/");
+let pendingLink = true;
 const compact = matchMedia("(max-width: 775px)");
 const dateGroups = {today:"Hoy", yesterday:"Ayer", week:"Esta semana", last_week:"Semana pasada", older:"Anteriores", unknown:"Sin fecha"};
 const zone = "Etc/GMT+6";
 const localDate = new Intl.DateTimeFormat("es-MX", {timeZone:zone,day:"numeric",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
-const attention = c => active(c) || c.priority === "P1";
+const attention = c => active(c) || reviewing(c) || c.priority === "P1";
 let grouped = localStorage.getItem("desk.group") === "yes";
 const folded = new Set((localStorage.getItem("desk.folds") || "").split(",").filter(Boolean));
 const searchFolds = new Set();
@@ -203,7 +206,7 @@ function renderGroups(cards, row, searching) {
     const previous = new Set((sessionStorage.getItem(storageKey) || "").split(","));
     const current = cards.filter(attention).map(c=>{
       const key = foldKey(c.origin_group || "unknown");
-      const signal = key+"."+c.id+"."+c.priority+"."+active(c);
+      const signal = key+"."+c.id+"."+c.priority+"."+(active(c) || reviewing(c));
       if (!previous.has(signal)) folded.delete(key);
       return signal;
     });
@@ -214,7 +217,7 @@ function renderGroups(cards, row, searching) {
     const subset=cards.filter(c=>(c.origin_group || "unknown")===bucket);
     if (!subset.length) return "";
     const key=foldKey(bucket);
-    const p1=subset.filter(c=>c.priority==="P1").length, running=subset.filter(active).length;
+    const p1=subset.filter(c=>c.priority==="P1").length, running=subset.filter(c=>active(c) || reviewing(c)).length;
     const flags=[p1 && p1+" P1", running && running+" en curso"].filter(Boolean).join(" · ");
     const hide=folds.has(key);
     return `<div class="date-section">
@@ -294,25 +297,28 @@ function render() {
   if (selected && !term && !filter) sessionStorage.setItem("desk.selected."+view,selected);
   $("#list").innerHTML = renderGroups(cards, c => {
     const {current, line} = stageProgress(c);
+    const review = c.review?.history[0];
     return `
     <div class="case-row"><button class="row" data-case="${c.id}" aria-pressed="${c.id===selected}">
       <span class="row-top">${priority(c)}<strong>${md.compact(c.title)}</strong>${linearBadge(c)}</span>
       <span class="row-dates">${originLabel(c)}<time title="${utc(c.observed_at)}">Observación · ${relative(c.observed_at)}</time></span>
-      <span class="excerpt">${md.compact(flowSummary(c) || c.summary?.fields.problem || c.evidence)}</span>
+      <span class="excerpt">${md.compact((view===REVIEWS && review?.report?.verdict) || flowSummary(c) || c.summary?.fields.problem || c.evidence)}</span>
       <span class="row-foot">
         ${rowProgress(c, current)}
         <span class="row-meta">
           ${c.support && !isNew(c) ? safe(owners[c.support.owner]) : ""}
           <span class="source">${icon(c.scope.kind)}${sources[c.source]}</span>
-          ${c.chat ? `<span class="live ${states[c.chat.state][1]}">${icon("agent")}${states[c.chat.state][0]}</span>` : ""}
+          ${view===REVIEWS ? reviewBadge(review) : c.chat ? `<span class="live ${states[c.chat.state][1]}">${icon("agent")}${states[c.chat.state][0]}</span>` : ""}
         </span>
       </span>
       ${line}
-      ${c.assignment ? `<small class="assigned">${icon("agent")}${c.locked || c.workflow?.plan ? "Chat · "+safe(specLabel(c.chat?.assignment)) : "Próximo · "+safe(specLabel(selectedSpec(c)))}</small>` : ""}${icon("right")}
+      ${view===REVIEWS ? `<small class="assigned">${icon("pr")}${safe(c.scope.repo)} #${c.scope.number} · ${review?.head ? "Review" : "Observado"} <code>${safe((review?.head || c.scope.sha).slice(0,8))}</code></small>` :
+        c.assignment ? `<small class="assigned">${icon("agent")}${c.locked || c.workflow?.plan ? "Chat · "+safe(specLabel(c.chat?.assignment)) : "Próximo · "+safe(specLabel(selectedSpec(c)))}</small>` : ""}${icon("right")}
     </button>${followButton(c)}</div>`;
   }, Boolean(term || filter)) || `<div class="empty">${icon(view===FOLLOWING && !term ? "star" : "search")}${
     term || filter ? 'Sin coincidencias. <button class="text" data-clear>Limpiar búsqueda</button>' :
     view===FOLLOWING && data.interactive ? 'Marca la estrella de un caso para verlo aquí.' :
+    view===REVIEWS ? 'No hay PR en etapa de review.' :
     tickets.length ? 'Hay tickets ocultos. <button class="text" data-choose-linear>Cambiar estados de Linear</button>' :
     'No hay casos en esta vista.'}</div>`;
   const current = cards.find(c => c.id === selected);
@@ -353,15 +359,10 @@ const useSelection = c => supportsPlan() && !c.chat?.id && launchInfo(c).actions
 const inCatalog = spec => data.catalog?.[spec.provider]?.[spec.model]?.includes(spec.effort);
 const modelName = id => id.replace(/^claude-(opus|sonnet)-(\d+)(?:-(\d+))?$/,
   (_, family, major, minor) => (family==="opus" ? "Opus " : "Sonnet ") + major + (minor ? "."+minor : ""));
-function picker(c) {
-  if (!c.assignment || !data.catalog || !["issue","pr","support","dag"].includes(c.scope.kind)) return "";
-  if (c.workflow && (c.locked || ["decision","authorized"].includes(c.workflow.state))) return "";
-  const current = c.assignment;
-  const chosen = selectedSpec(c);
+function modelSelector(chosen, frozen) {
   const models = data.catalog[chosen.provider] || {};
   const levels = models[chosen.model] || [];
   const known = inCatalog(chosen);
-  const frozen = c.locked || c.support?.notice || c.support?.closed || sending;
   function options(items,value,name=v=>v) {
     return [...new Set([...items,value])].map(v=>`<option value="${safe(v)}" ${v===value?"selected":""} ${items.includes(v)?"":"disabled"}>${safe(name(v))}</option>`).join("");
   }
@@ -369,29 +370,40 @@ function picker(c) {
     chosen.provider==="claude" && data.claudeCode ? "Al iniciar, Claude Code usará tu sesión del Mac (Llavero)." :
     data.checked.includes(chosen.provider) ? "Catálogo de cuenta" : data.passive ? "Solo preferencias · modo consulta" :
       "Modelos de referencia · falta verificar el acceso de " + providerNames[chosen.provider];
-  return `<div class="picker">
-    <div class="spread"><h3>${supportsPlan()?"Investigación y plan":"Próximo intento"}</h3><small>${same(chosen,data.default) ? "Predeterminado":"Personalizado"}</small></div>
-    <fieldset ${frozen?"disabled":""}>
+  return `<fieldset ${frozen?"disabled":""}>
       <label>Proveedor<select data-pick="provider">${options(Object.keys(data.catalog).filter(k=>Object.keys(data.catalog[k]).length), chosen.provider,k=>providerNames[k])}</select></label>
       <label>Modelo<select data-pick="model">${options(Object.keys(models),chosen.model,modelName)}</select></label>
       <label>Thinking effort<select data-pick="effort">${options(levels,chosen.effort)}</select></label>
     </fieldset>
-    <small>${safe(status)}</small>
+    <small>${safe(status)}</small>`;
+}
+function picker(c) {
+  if (!c.assignment || !data.catalog || !["issue","pr","support","dag"].includes(c.scope.kind)) return "";
+  if (c.workflow && (c.locked || ["decision","authorized"].includes(c.workflow.state))) return "";
+  const current = c.assignment;
+  const chosen = selectedSpec(c);
+  const frozen = c.locked || c.support?.notice || c.support?.closed || sending;
+  const known = inCatalog(chosen);
+  return `<div class="picker">
+    <div class="spread"><h3>${supportsPlan()?"Investigación y plan":"Próximo intento"}</h3><small>${same(chosen,data.default) ? "Predeterminado":"Personalizado"}</small></div>
+    ${modelSelector(chosen,frozen)}
     ${c.locked ? '<small>Chat activo o incierto. Selección bloqueada.</small>' : ""}
     ${!same(chosen,current) && !useSelection(c) ? `<div class="actions"><button class="secondary" data-discard>Descartar</button><button class="primary" data-save ${!known || frozen?"disabled":""}>Guardar selección</button></div><small>Solo guarda la preferencia para este caso.</small>` : ""}
   </div>`;
 }
-document.addEventListener("change",event=>{
+function readSelection(field) {
+  const val = k => field.closest("fieldset").querySelector(`[data-pick="${k}"]`).value;
+  const provider=val("provider"), models=data.catalog[provider] || {};
+  const model=field.dataset.pick==="provider" ? Object.keys(models)[0] : val("model");
+  const levels=models[model] || [];
+  return {provider,model,effort:levels.includes(val("effort")) ? val("effort") : levels[0]};
+}
+$("#detail").addEventListener("change",event=>{
   if (!event.target.dataset.pick) return;
   const c = data.cases.find(x=>x.id===selected);
-  const val = k => document.querySelector(`[data-pick="${k}"]`).value;
-  const provider=val("provider"), models=data.catalog[provider];
-  const model=event.target.dataset.pick==="provider" ? Object.keys(models)[0] : val("model");
-  if (!models[model]) return;
-  const effort=models[model].includes(val("effort")) ? val("effort") : models[model][0];
-  draft={id:c.id,revision:c.revision,spec:{provider,model,effort}};
+  draft={id:c.id,revision:c.revision,spec:readSelection(event.target)};
   render();
-  document.querySelector(`[data-pick="${event.target.dataset.pick}"]`)?.focus({preventScroll:true});
+  $("#detail").querySelector(`[data-pick="${event.target.dataset.pick}"]`)?.focus({preventScroll:true});
 });
 function claimStatus(c) {
   const statuses = {multiple:"Varios PR · sin reacción",other:"Otro responsable",observed:"Verificado en origen",blocked:"Bloqueado · falta conector autorizado",available:"Sin confirmar"};
@@ -406,6 +418,8 @@ async function save(c, path, extra) {
   sending = true;
   try {
     await api(path,{id:c.id,revision:c.revision,...extra});
+    if (path==="/api/review") return notify("Review solicitado");
+    if (path==="/api/review/cancel") return notify("Cancelación del review solicitada");
     draft=undefined;
     if (path === "/api/decision") {
       if (selected === c.id) { view=2; filter=""; $("#search").value=""; }
@@ -625,12 +639,16 @@ function openButton(c, attempt) {
   if (!data.native || !attempt?.chat || c.chat?.owner==="monitor") return "";
   // The server resolves the latest attempt for this chat, even on an older history row.
   const session = c.attempts.find(a=>a.chat===attempt.chat);
+  return desktopButton(session, c.locked, active(c));
+}
+
+function desktopButton(session, locked, running) {
   const app = session.assignment.provider==="claude" ? "Claude Desktop" : "Codex";
   let reason = "";
-  if (c.locked) reason = active(c) ? "Disponible cuando termine el turno del caso." : "Falta confirmar si el turno terminó.";
+  if (locked) reason = running ? "Disponible cuando termine el turno del caso." : "Falta confirmar si el turno terminó.";
   else if (!session.verified) reason = "Falta verificar este chat.";
   else if (!session.desktop) reason = "Este chat se guardó en un perfil separado. Puedes leer los resultados en el historial.";
-  return `<button class="secondary open-desktop" data-desktop="${safe(session.chat)}" data-owner="${c.id}"
+  return `<button class="secondary open-desktop" data-desktop="${safe(session.chat)}" data-owner="${session.problem}"
     ${reason ? "disabled" : ""}>${icon("open")}Abrir en ${app}</button>
     ${reason ? `<small class="applied">${reason}</small>` : ""}`;
 }
@@ -674,10 +692,79 @@ function reviewPermission(token) {
   box.querySelector("[data-deny]").onclick=()=>decide(false);
 }
 
+function reviewBadge(attempt) {
+  if (!attempt) return tag("pending","Sin review local");
+  if (attempt.stale) return tag("unknown","Por revalidar");
+  if (attempt.state!=="completed") return tag(attempt.state);
+  if (!attempt.report) return tag("unknown","Sin informe verificado");
+  const n=attempt.report.findings.length;
+  return tag(n ? "decision" : "completed", n ? n+" hallazgo"+(n===1?"":"s") : "Sin hallazgos");
+}
+function reviewResult(a, canDraft=false, linked=true) {
+  const report=a.report;
+  return `<div class="review-result">
+    <small>${safe(specLabel(a.assignment))} · ${utc(a.updated)}</small>
+    ${a.head ? `<small>Base <code title="${safe(a.base)}">${safe(a.base?.slice(0,8))}</code> → HEAD <code title="${safe(a.head)}">${safe(a.head.slice(0,8))}</code></small>` : ""}
+    ${a.chat ? `<small>Chat · ${linked ? `<a href="#chat/${safe(a.chat)}"><code>${safe(a.chat)}</code></a>` : `<code>${safe(a.chat)}</code>`}</small>` : ""}
+    ${a.desktop ? desktopButton(a,false,false) : ""}
+    ${a.status_note ? md.render(a.status_note,"result") : ""}
+    ${report ? `${md.render(report.verdict,"review-verdict")}
+      <h4>Qué hace el PR</h4>${md.render(report.summary)}
+      ${report.findings.map((finding,i)=>`<article>
+        <h4>${i+1}. ${md.compact(finding.title)}</h4>${md.render(finding.body)}
+        ${canDraft && finding.draft ? `<button class="text" data-finding="${i}">Revisar borrador para GitHub ${icon("right")}</button>` : ""}
+      </article>`).join("")}
+      ${report.limitations ? `<h4>Alcance y límites</h4>${md.render(report.limitations)}` : ""}` :
+      a.note ? md.render(a.note,"result") : ""}
+    ${permissionReport(a)}
+  </div>`;
+}
+function reviewPanel(c) {
+  if (!c.review) return "";
+  const {history,reason}=c.review, [latest,...prior]=history;
+  const busy=reviewing(c);
+  const canDraft=latest?.state==="completed" && latest.verified && !latest.stale && c.destinations?.GitHub;
+  return `<section class="pr-review">
+    <div class="spread"><h3>${icon("pr")} Review privado</h3>${reviewBadge(latest)}</div>
+    <div class="actions">
+      ${busy ? `<button class="secondary" data-cancel-review ${sending?"disabled":""}>${icon("stop")}Cancelar review</button>` :
+        `<button class="primary" data-review ${reason || sending || !data.catalog?"disabled":""}>${icon("play")}${latest?"Repetir review":"Hacer review"}</button>`}
+    </div>
+    <small>${busy ? "El informe aparecerá aquí." : safe(reason || "Se comprueba la revisión actual en GitHub. Tú eliges qué publicar.")}</small>
+    ${latest ? reviewResult(latest,canDraft) : ""}
+    ${prior.map(a=>`<details class="review-${a.id}">
+        <summary>Review #${a.id} · ${safe(a.head?.slice(0,8)) || "Sin SHA"} · ${states[a.state][0]}</summary>
+        ${reviewResult(a)}</details>`).join("")}
+  </section>`;
+}
+function requestReview(c,cancel) {
+  const last=c.review.history[0];
+  const target=`<p>${md.compact(c.title)}</p><code>${safe(c.scope.repo)} #${c.scope.number}</code>`;
+  if (cancel) return dialog("Cancelar review",target+`<p>Se detendrá solo el review #${last.id}.</p>`,
+    ()=>save(c,"/api/review/cancel",{confirmed:true,attempt:last.id}));
+  let assignment=last?.assignment || c.assignment || data.default;
+  dialog(last?"Repetir review":"Hacer review",target+`
+    <div class="picker review-picker">${modelSelector(assignment,false)}</div>
+    <p>El agente usará <code>ender-pr-review</code> para revisar la base y el HEAD actuales en un chat independiente. Los hallazgos y borradores quedarán privados. No se aprobará el PR.</p>`,
+    ()=>save(c,"/api/review",{confirmed:true,assignment}));
+  const confirm=$("#confirm");
+  confirm.textContent="Iniciar review";
+  confirm.disabled=!inCatalog(assignment);
+  const picker=modal.querySelector(".review-picker");
+  picker.onchange=event=>{
+    const field=event.target.dataset.pick;
+    assignment=readSelection(event.target);
+    picker.innerHTML=modelSelector(assignment,false);
+    picker.querySelector(`[data-pick="${field}"]`).focus();
+    confirm.disabled=!inCatalog(assignment);
+  };
+}
+
 function detail(c) {
   const s = c.scope, last = c.attempts[0];
   const brief = caseText(c);
   const available = launchInfo(c);
+  const reason = c.review && c.chat?.owner==="monitor" ? "El chat del monitor se conserva aparte de los reviews." : available.reason;
   const manual = supportsPlan() ? c.manual_request : c.pending;
   const {current, steps, line} = stageProgress(c);
   let info;
@@ -714,8 +801,9 @@ function detail(c) {
       <h2>${md.compact(c.title)}</h2>
       <div class="line">${caseTag(c, current)}${linearBadge(c)}${sources[c.source]}<i class="sep"></i><time>Observación · ${utc(c.observed_at)}</time></div>
       <div class="detail-origin">${originLabel(c)}${c.origin_at?" · UTC−6":""}</div>
+      ${reviewPanel(c)}
       ${summaryPanel(c, brief)}
-      ${c.repo && ["pr","dag","issue","support"].includes(s.kind) ?
+      ${view!==REVIEWS && c.repo && ["pr","dag","issue","support"].includes(s.kind) ?
         `<div class="work-copy"><strong>${icon("agent")} ${safe(c.project)}</strong>
         <small>Shell y MCP del perfil local · Copia por caso</small><code>${safe(c.repo)}</code></div>` : ""}
       ${problem && last.note!==brief.blocked ? `<div class="result red" role="status">${md.render(last.note)}</div>` : ""}
@@ -725,7 +813,7 @@ function detail(c) {
         `<button class="secondary" data-action="resume" data-evidence-only ${dirty || sending?"disabled":""}>
           ${icon("play")}Continuar con la evidencia reunida</button>
         <small>Claude consolidará el diagnóstico y preparará el plan en el mismo chat, sin ejecutar comandos ni consultas nuevas.</small>` : ""}
-      ${quick ? `<div class="quick-start">
+      ${quick && view!==REVIEWS ? `<div class="quick-start">
         ${picker(c)}
         ${launch ? `<div class="actions">${button(launch)}
           ${canCheck ? `<button class="secondary" data-check="${launch}" ${dirty || sending?"disabled":""}>Comprobar etapa</button>` : ""}</div>
@@ -753,14 +841,14 @@ function detail(c) {
       ${last.state==="completed" ? md.render(last.note,"result") : ""}</section>` : ""}
     ${flowPanel(c)}
     <section>
-      ${quick ? "" : picker(c)}
+      ${quick || view===REVIEWS ? "" : picker(c)}
       <div class="chat-head">${icon("agent")} ${safe(providerNames[c.chat?.assignment?.provider] || (c.chat?"Chat":"Agente"))} ${c.chat ? tag(c.chat.state) : '<span class="tag gray">Sin sesión</span>'}</div>
       ${c.chat ? `<small class="applied">${c.chat.owner==="monitor"?"Fuente":last?.effective?"Verificado":"Solicitado"} · ${safe(specLabel(c.chat.assignment))}</small>` : ""}
       ${c.chat?.id ? `<a class="thread-id" href="#chat/${c.chat.id}" data-chat>${safe(c.chat.id)}${icon("open")}</a>` : ""}
       ${openButton(c,last)}
       ${last?.verified ? `<div class="proof">${icon("done")}ID y turno verificados · ${utc(last.verified).slice(11)}</div>` : ""}
       ${!problem && last?.note && !((c.workflow || checkName(last)) && last.state==="completed") ? md.render(last.note,"result") : ""}
-      ${!quick && available.reason ? `<p class="agent-info">${safe(available.reason)}</p>` : ""}
+      ${!quick && reason ? `<p class="agent-info">${safe(reason)}</p>` : ""}
       ${!quick && launch ? `<div class="agent-info">${icon("shield")}${safe(specLabel(selectedSpec(c)))}</div>` : ""}
       <div class="actions">${controls.map(button).join("")}</div>
       ${claimStatus(c)}
@@ -769,7 +857,7 @@ function detail(c) {
     </section>
     ${data.catalog && !c.pending && !c.locked && c.workflow?.state!=="authorized" && !c.historical && !c.support?.notice && !c.support?.closed && c.stage!=="validated" ?
        `<details class="gates requests"><summary>Solicitar autorización local</summary>
-       <div>${["implementation","review","merge","deploy",...(s.kind==="dag"?["clear"]:[])].map(k=>`<button data-propose="${k}">${purposes[k]}</button>`).join("")}</div>
+       <div>${["implementation",...(c.review?[]:["review"]),"merge","deploy",...(s.kind==="dag"?["clear"]:[])].map(k=>`<button data-propose="${k}">${purposes[k]}</button>`).join("")}</div>
        Queda en Necesita decisión. No se ejecuta ni se publica.</details>` : ""}
     <details class="gates future"><summary>Permisos y acciones futuras</summary>
       <div>${["Acknowledge","Clear","Retry","Aprobar","Merge","Deploy"].map(a=>`<button disabled>${a}</button>`).join("")}</div>
@@ -807,24 +895,36 @@ function historyFor(c, id = c.chat?.id) {
 }
 modal.onclose = () => { if (location.hash.startsWith("#chat/")) history.replaceState(null,"","/"); };
 function observation(c) {
-  const {attempts, actions, reason, permission, ...snapshot} = c;
+  const {attempts, actions, reason, permission, review, ...snapshot} = c;
   dialog("Observación local", `<p>${sources[c.source]} · ${utc(c.observed_at)}</p>
     ${fields([["Primera señal",utc(c.first_seen)],["Identidad",c.key]])}
     ${md.code(JSON.stringify(snapshot,null,2),"json")}`);
 }
-function openChatLink() {
+function openLink() {
   const chat = location.hash.slice(1);
+  if (data && (chat==="reviews" || chat.startsWith("reviews/"))) {
+    view=REVIEWS;
+    selected=data.cases.find(c=>inView(c,REVIEWS) && c.id===chat.slice(8))?.id;
+    document.body.classList.toggle("focused",Boolean(selected));
+    filter=""; $("#search").value="";
+    render();
+    history.replaceState(null,"","/");
+    return;
+  }
   if (!data || !chat.startsWith("chat/")) return;
-  const c = data.cases.find(item=>item.chat?.id===chat.slice(5) || item.attempts.some(a=>a.chat===chat.slice(5)));
+  const byChat=a=>a.chat===chat.slice(5);
+  const c = data.cases.find(item=>item.chat?.id===chat.slice(5) || item.attempts.some(byChat) || item.review?.history.some(byChat));
   if (!c) return notify("El chat no está vinculado a este panel.");
   if (!matchesLinear(c)) linearSelection.add(norm(linearStatus(c)));
-  view = views.findIndex((_,i)=>inView(c,i));
+  const review=c.review?.history.find(byChat);
+  view = review && inView(c,REVIEWS) ? REVIEWS : views.findIndex((_,i)=>inView(c,i));
   filter = ""; $("#search").value = ""; selected = c.id;
   render();
   document.body.classList.add("focused");
+  if (review) return dialog("Review #"+review.id,reviewBadge(review)+reviewResult(review,false,false));
   historyFor(c,chat.slice(5));
 }
-window.addEventListener("hashchange", openChatLink);
+window.addEventListener("hashchange", openLink);
 
 async function api(path, body) {
   const response = await fetch(path, {
@@ -997,16 +1097,16 @@ async function refresh(force=false) {
     $("#alert").hidden = true;
     $("#updated").textContent = "Panel actualizado " + utc(Date.now()/1000).slice(11);
     if (changed || restored) render();
-    if (pendingChat) { pendingChat = false; openChatLink(); }
+    if (pendingLink) { pendingLink = false; openLink(); }
   } catch (err) {
     $("#loader").hidden = true;
     $("#alert").textContent = "Sin conexión al panel. Si el servidor está detenido, haz doble clic en Abrir.command en el Mac.";
     $("#alert").hidden = false;
-    document.querySelectorAll("[data-action],[data-authorize],[data-report],[data-follow],[data-check],[data-skills],[data-permission],[data-desktop]").forEach(b=>b.disabled=true);
+    document.querySelectorAll("[data-review],[data-cancel-review],[data-action],[data-authorize],[data-report],[data-follow],[data-check],[data-skills],[data-permission],[data-desktop]").forEach(b=>b.disabled=true);
   } finally {
     loading = false;
     if (pendingRefresh) { pendingRefresh = false; refresh(true); }
-    else nextPoll = setTimeout(refresh, data?.cases.some(c => ["starting","running"].includes(c.chat?.state)) ? (data.demo?200:900) : 12000);
+    else nextPoll = setTimeout(refresh, data?.cases.some(c => reviewing(c) || ["starting","running"].includes(c.chat?.state)) ? (data.demo?200:900) : 12000);
   }
 }
 async function toggleFollow(button) {
@@ -1088,6 +1188,11 @@ document.addEventListener("click", event => {
     $(`[data-bucket="${d.bucket}"]`)?.focus({preventScroll:true});
     return;
   }
+  if ("review" in d || "cancelReview" in d) return requestReview(c,"cancelReview" in d);
+  if ("finding" in d) {
+    const attempt=c.review.history[0];
+    return composeComment(c,"GitHub",attempt.report.findings[d.finding].draft,attempt.id);
+  }
   if (d.comment) return composeComment(c, d.comment);
   if ("editSummary" in d) return editSummary(c);
   if ("skills" in d) return skillDialog();
@@ -1158,7 +1263,7 @@ $("#sort").onchange = render;
 refresh();
 
 // Drafts are literal text. Bind the final click to the verified account, text and destination.
-function composeComment(c, service) {
+function composeComment(c, service, draftText="", reviewAttempt) {
   const url = c.destinations[service];
   dialog("Comentar en "+service, `<a class="history-id" href="${safe(url)}" target="_blank" rel="noopener noreferrer">${safe(url)}</a>
     <form class="comment-form">
@@ -1170,6 +1275,7 @@ function composeComment(c, service) {
   const form=modal.querySelector("form");
   const input=form.elements.text, status=form.querySelector('[role="status"]');
   const next=form.querySelector('[type="submit"]');
+  input.value=draftText;
   let preview;
   input.oninput=()=>{
     preview=undefined;
@@ -1180,7 +1286,7 @@ function composeComment(c, service) {
     event.preventDefault();
     if (next.disabled || !input.value.trim()) return;
     const post=Boolean(preview);
-    const body={id:c.id,revision:c.revision,service,text:input.value};
+    const body={id:c.id,revision:c.revision,service,text:input.value,review_attempt:reviewAttempt};
     if (post) Object.assign(body,{token:preview.token,confirmed:true});
     next.disabled=input.readOnly=true;
     status.textContent=post ? "Enviando…" : "Comprobando cuenta y destino…";

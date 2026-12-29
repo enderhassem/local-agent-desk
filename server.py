@@ -14,6 +14,7 @@ import webbrowser
 import codex_local
 import claude_local
 import planning
+import reviews
 import workspace
 import comments
 from demo import fixtures, inbox, trial
@@ -116,11 +117,13 @@ class Center:
             case = self.store._visible_case(db,pid)
             job = self.store._attempt(db,db.execute("""SELECT * FROM attempts
                 WHERE problem=? AND chat=? ORDER BY id DESC LIMIT 1""",(pid,chat)).fetchone())
-            if (not job or not job["desktop"] or case["monitor_id"] or pid in self.stops
+            review = job and job["action"] == "pr_review"
+            if (not job or not job["desktop"] or (case["monitor_id"] and not review) or pid in self.stops
                     or self.store._locked(case, self.store.latest(db,pid))):
                 raise Conflict("Abre un chat local verificado cuando el agente haya terminado.")
-            cwd = Path(self.store._checkout(pid))
-            if not cwd.is_dir() or cwd.resolve()!=self.store.root.resolve()/"repos"/pid:
+            subdir = Path("reviews")/str(job["id"]) if review else Path("repos")/pid
+            cwd = self.store.root / subdir
+            if not cwd.is_dir() or cwd.resolve() != self.store.root.resolve()/subdir:
                 raise Conflict("No se encuentra la copia local del caso.")
             if job["assignment"]["provider"] == "claude":
                 args = [str(claude_local.BINARY),"--desktop","--resume",chat]
@@ -171,7 +174,13 @@ class Center:
         try:
             if job.get("repo"):
                 try:
-                    head = workspace.prepare(self.store, job)
+                    if job["action"] == "pr_review":
+                        reviews.prepare(self.store,job)
+                        if stop.is_set() or not self.store.still_current(job):
+                            self.store.update(job,"cancelled",note="El review se detuvo antes del turno.")
+                            return
+                    else:
+                        head = workspace.prepare(self.store, job)
                     if job["action"] == "implement":
                         self.store.record_base(job, head)
                 except Invalid as exc:
@@ -209,6 +218,27 @@ class Center:
             del self.stops[pid]
             self.store.update(job, "failed", note="No se pudo iniciar el proceso local.")
             raise Conflict("No se pudo iniciar el agente.") from None
+
+    def review(self, body, cancel):
+        fields = {"id","revision","confirmed","attempt" if cancel else "assignment"}
+        require(isinstance(body,dict) and set(body)==fields and body["confirmed"] is True)
+        pid, rev = body["id"], body["revision"]
+        require(matches("[0-9a-f]{32}",pid) and type(rev) is int and 0 < rev < 2**63)
+        with self.lock:
+            if cancel:
+                aid = body["attempt"]
+                require(type(aid) is int and 0 < aid < 2**63)
+                with self.store.db() as db:
+                    self.store._case(db,pid,rev)
+                    current = db.execute("""SELECT 1 FROM attempts WHERE id=? AND problem=?
+                            AND action='pr_review' AND state IN ('starting','running')""", (aid,pid)).fetchone()
+                    if not current or pid not in self.stops:
+                        raise Conflict("No hay un review activo para cancelar.")
+                    self.stops[pid].set()
+                return {"attempt":aid}
+            job = self.store.start_review(pid,rev,body["assignment"])
+            self.start(job)
+            return {"attempt":job["id"]}
 
     def decision(self, body):
         fields = {"id", "revision", "planning", "confirmed"}
@@ -352,7 +382,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized(post=True):
             return self.respond(403, {"error": "Acceso denegado."})
         if self.path not in ("/api/action","/api/assignment","/api/request","/api/decision",
-                             "/api/trial","/api/report-dag","/api/summary","/api/comment",
+                             "/api/trial","/api/report-dag","/api/summary","/api/comment","/api/review","/api/review/cancel",
                              "/api/following","/api/skills","/api/desktop","/api/permission"):
             return self.respond(404, {"error": "Ruta desconocida"})
         try:
@@ -373,6 +403,8 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/skills":
                 require(isinstance(body, dict) and set(body) == {"stage","version","body"})
                 result = self.server.center.store.edit_skill(**body)
+            elif self.path in ("/api/review","/api/review/cancel"):
+                result = self.server.center.review(body, self.path == "/api/review/cancel")
             elif self.path == "/api/comment":
                 require(self.server.center.store.interactive)
                 result = comments.submit(self.server.center.store,body)

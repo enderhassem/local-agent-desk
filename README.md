@@ -56,13 +56,21 @@ If you continued a blocked investigation in Claude Code, let that turn finish an
 
 After a blocked investigation or plan, **Continuar con la evidencia reunida** uses two turns in the same Claude chat to consolidate existing findings and prepare a plan without tools or fresh queries. Keep any unverified checks in the plan. Implementation still requires separate authorization.
 
+## Private PR reviews
+
+Open **Reviews** in repository mode to see one card per PR in the review stage, including your own and teammates’ PRs. The list uses existing snapshots. A Linear issue by itself does not identify a PR. The personal review workflow needs Git read access, authenticated GitHub CLI access, the repository in `repositories.json` and the local skill at `~/.codex/skills/ender-pr-review/SKILL.md` with its evidence, pipeline and ticket-scope references. These private files are not bundled.
+
+1. Choose **Hacer review**, select the provider, model and reasoning effort, then confirm. The agent receives the local skill, its references, the exact comparison and any linked ticket URL. It runs one private turn in a separate checkout under `.control/personal/reviews/<attempt>`. The original chat, plan and monitor remain separate. Active or uncertain work on that PR reserves its slot.
+2. Inspect the verdict, evidence, limits and findings. **Repetir review** checks GitHub again, including when a monitor still lists an older SHA. Each attempt has its own chat and checkout. The panel keeps earlier reports and marks a report stale if the base or HEAD changed during review.
+3. Choose **Revisar borrador para GitHub** on a finding to edit its general PR comment. Preview the exact destination, identity and text before confirming the individual send. Both steps recheck the open PR, base and HEAD. The panel never submits a formal approval or requests changes.
+
 ## Stage skills
 
 With a repository configured, open **Skills** to edit and preview the Markdown instructions for each of the eight stages. **Guardar skill** applies to future turns across cases on this Mac. The panel takes a snapshot when it reserves a turn. Private overrides live in SQLite under `.control/`. **Restaurar original** restores the matching [built-in skill](stage_skills). A stale edit returns HTTP 409.
 
 - **Investigando** and **Plan** run consecutively in one chat. Both can consult the local shell and MCP tools subject to the provider's permissions. **Implementación** runs only after explicit authorization of the plan.
 - **Comprobar etapa** runs one report for **Detectado**, **Review**, **Merge**, **Deploy** or **Validado** on eligible cases. It uses the verified chat if one exists. It cannot authorize implementation, merge, deploy or advance the case. A pending plan takes precedence.
-- Each native turn sends the selected skill and that case's snapshot, links, summary, personal notes, imported events, previous reports, plans and decisions to the selected provider. Review sensitive notes before starting. A provider change carries that case history to the new provider. Data from other cases and authentication receipts are excluded.
+- Each native case workflow turn sends the selected stage skill and that case's snapshot, links, summary, personal notes, imported events, previous reports, plans and decisions to the selected provider. Review sensitive notes before starting. A provider change carries that case history to the new provider. Data from other cases and authentication receipts are excluded.
 - The panel retains complete reports and accepts any nonempty list of plan steps. Provider context windows and output limits still apply. The HTTP request size limit for saving a skill or summary is 8 MiB. The isolated launcher without a repository keeps its restricted inputs and tools.
 
 ## Trust boundary

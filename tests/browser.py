@@ -152,7 +152,7 @@ class BrowserTest(TestCase):
         from unittest.mock import patch
         sent=[]
         @contextmanager
-        def connect(service, url):
+        def connect(service, url, review=None):
             yield "@test", "1", "42", lambda text: sent.append(text) or url+"#issuecomment-1"
         evidence = """<p id="result">Inicio</p>
 <script>
@@ -210,6 +210,74 @@ catch { document.getElementById('result').textContent='Aislado'; }
                     page.locator(f'dialog [data-desktop="{CHAT}"]').click()
                 self.assertEqual(opened.value.status,202)
                 self.assertEqual(launch.call_args.args[0][-3:],["--desktop","--resume",CHAT])
+
+    def test_review_of_monitored_pr_keeps_draft_private_until_confirmation(self):
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        import reviews
+        store=Ledger(self.root/"personal")
+        (self.root/"source"/".git").mkdir(parents=True)
+        (store.root/"repositories.json").write_text(json.dumps(
+            {"default":str(self.root/"source"),"github":["demo/repo"]}))
+        store.observe(sample())
+        pid=store.observe(sample(title="Actualizar validación",source="github",status="decision",stage="review",
+                                 scope=dict(kind="pr",repo="demo/repo",number=7,sha="a"*40),
+                                 chat=dict(id=CHAT,state="completed")))
+        store.propose(pid,1,"review")
+        target=dict(head="b"*40,base="c"*40)
+        sent,lookups,assignments=[],[],[]
+        def run(store,job,stop):
+            assignments.append(job["assignment"])
+            number=job["id"]
+            store.update(job,"running",chat=CHAT[:-1]+str(number+1))
+            report=dict(**target,skill=str(reviews.SKILL),verdict="Un hallazgo",summary="Cambia la validación",
+                        findings=[dict(title="Sin entrada",body="Falla con **cero** filas.",draft="Check empty inputs.")],
+                        limitations="Sin validación externa")
+            store.update(job,"completed",turn="turn",verified=True,receipt="fixture",note=json.dumps(report))
+        @contextmanager
+        def connect(service,url,review=None):
+            lookups.append(review)
+            yield "@test","1","7",lambda text: sent.append(text) or url+"#issuecomment-1"
+        with ExitStack() as stack:
+            for name,value in [("server.Center.refresh_codex",lambda center:None),("claude_local.BINARY",Path("/usr/bin/false")),
+                               ("claude_local.run",run),("reviews.instructions",lambda job:"Review"),
+                               ("review_source.prepare",lambda store,job:target),("comments.connection",connect)]:
+                stack.enter_context(patch(name,value))
+            recheck=stack.enter_context(patch("review_source.target",return_value=target))
+            page=stack.enter_context(panel(self.root))
+            page.get_by_role("button",name="Reviews · 1").click()
+            expect(page.locator("[data-case]")).to_have_count(1)
+            page.locator("[data-review]").click()
+            page.locator("dialog [data-pick=provider]").select_option("claude")
+            page.locator("dialog [data-pick=model]").select_option("claude-sonnet-5-6")
+            page.locator("dialog [data-pick=effort]").select_option("high")
+            page.locator("#confirm").click()
+            result=page.locator(".pr-review > .review-result")
+            expect(result.locator("article strong")).to_have_text("cero",timeout=10000)
+            self.assertEqual(assignments,[dict(provider="claude",model="claude-sonnet-5-6",effort="high")])
+            expect(result).to_contain_text("bbbbbbbb")
+            expect(page.locator(".thread-id")).to_have_text(CHAT)
+            page.set_viewport_size({"width":390,"height":844})
+            page.locator("[data-case]").click()
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth<=innerWidth"))
+            page.locator("[data-finding]").click()
+            expect(page.locator("dialog textarea")).to_have_value("Check empty inputs.")
+            self.assertEqual(lookups,[])
+            page.locator("dialog [type=submit]").click()
+            expect(page.locator("dialog [role=status]")).to_contain_text("@test")
+            self.assertEqual(sent,[])
+            page.locator("dialog [type=submit]").click()
+            expect(page.locator("dialog .comment-form a")).to_be_visible()
+            self.assertEqual(lookups,[target,target])
+            self.assertEqual(sent,["Check empty inputs."])
+            page.keyboard.press("Escape")
+            recheck.return_value=dict(target,head="d"*40)
+            page.locator("[data-review]").click()
+            page.locator("#confirm").click()
+            expect(page.locator(".pr-review > details")).to_have_count(1,timeout=10000)
+            expect(result.locator("article")).to_have_count(1,timeout=10000)
+            expect(page.locator("[data-finding]")).to_have_count(0)
+            expect(page.locator("[data-review]")).to_be_enabled()
 
     def test_permission_review_partial_history_and_open_on_mobile(self):
         from unittest.mock import patch
