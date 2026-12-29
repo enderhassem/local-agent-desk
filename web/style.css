@@ -475,3 +475,15 @@ dialog:has(.skill-editor) { width: min(700px, 94vw) }
 .permission-review [role=alert] { color:#ab253d }
 .open-desktop { display:flex; gap:6px; align-items:center; margin-top:10px; min-height:40px; font-size:13px }
 .open-desktop svg { width:16px; height:16px }
+
+.watch-actions button { display:flex; align-items:center; justify-content:center; gap:8px }
+.watch-actions svg { width:16px; height:16px; vertical-align:middle }
+dialog:has(.watch) { width:min(700px,94vw) }
+.watch-status, .watch-events li > div { display:flex; gap:10px; align-items:center; flex-wrap:wrap; font-size:13px }
+.watch-status { margin-top:14px }
+.watch-events { margin:14px 0; padding:0 14px; list-style:none; overflow:auto; max-height:46dvh; border:1px solid var(--line); border-radius:12px }
+.watch-events li { padding:12px 0; border-bottom:1px solid var(--line) }
+.watch-events li:last-child { border:0 }
+.watch-events time { color:var(--muted); margin-left:auto; font-size:12px }
+.watch-events p { white-space:pre-wrap; margin-top:4px; line-height:1.55 }
+.watch-footer { margin-bottom:12px }

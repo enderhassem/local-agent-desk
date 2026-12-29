@@ -639,7 +639,16 @@ function openButton(c, attempt) {
   if (!data.native || !attempt?.chat || c.chat?.owner==="monitor") return "";
   // The server resolves the latest attempt for this chat, even on an older history row.
   const session = c.attempts.find(a=>a.chat===attempt.chat);
+  if (active(c) && session.chat===c.chat.id) return watchButton(session, c.live);
   return desktopButton(session, c.locked, active(c));
+}
+
+function watchButton(session, live) {
+  return `<div class="actions watch-actions">
+    <button class="primary" data-watch="${safe(session.chat)}">${icon("agent")}Ver en vivo</button>
+    ${live?.desktop && session.assignment.provider==="codex" ?
+      `<a href="codex://threads/${safe(session.chat)}">Abrir en Codex ${icon("open")}</a>` : ""}
+  </div>`;
 }
 
 function desktopButton(session, locked, running) {
@@ -651,6 +660,64 @@ function desktopButton(session, locked, running) {
   return `<button class="secondary open-desktop" data-desktop="${safe(session.chat)}" data-owner="${session.problem}"
     ${reason ? "disabled" : ""}>${icon("open")}Abrir en ${app}</button>
     ${reason ? `<small class="applied">${reason}</small>` : ""}`;
+}
+
+function watchedCase(id) {
+  return data.cases.find(c=>(c.chat?.owner==="local" && c.chat.id===id) ||
+    c.review?.history.some(a=>a.chat===id));
+}
+
+function watchChat(id) {
+  const c = watchedCase(id);
+  if (!c) return notify("El chat ya no está disponible.");
+  history.replaceState(null,"","#live/"+id);
+  dialog("Actividad en vivo",`<div class="watch" data-session="${safe(id)}">
+    <strong>${safe(c.title)}</strong><code class="history-id">${safe(id)}</code>
+    <div class="watch-status" role="status"></div>
+    <ol class="watch-events" aria-label="Actividad reciente" tabindex="0"></ol>
+    <div class="watch-footer"></div>
+    <button class="text" data-record="${safe(id)}">Historial de sesiones ${icon("right")}</button>
+  </div>`);
+  updateWatch();
+}
+
+function updateWatch(offline=false) {
+  const panel=modal.querySelector(".watch");
+  if (!modal.open || !panel) return;
+  const id=panel.dataset.session;
+  const c=watchedCase(id);
+  const status=panel.querySelector(".watch-status"), footer=panel.querySelector(".watch-footer");
+  if (offline || !c) {
+    status.textContent=offline ? "Sin conexión · Última actividad recibida" : "El chat ya no está activo en este caso.";
+    footer.replaceChildren();
+    return;
+  }
+  const review=c.review?.history.find(a=>a.chat===id);
+  const last=review || c.attempts[0], pending=c.permission?.chat===id ? c.permission : null;
+  const running=["starting","running"].includes(last.state);
+  status.innerHTML=`${tag(pending?"blocked":last.state,pending?"Permiso pendiente":undefined)}
+    ${safe(providerNames[last.assignment.provider])} · ${safe(review ? stages.review : stages[phase(c)])} · #${last.id}`;
+  const list=panel.querySelector(".watch-events");
+  if (running) {
+    const events=[...(c.live?.events || [])];
+    const text=c.live?.draft || pending?.partial;
+    if (text && !events.some(e=>e.text===text)) events.push({label:providerNames[last.assignment.provider],text});
+    if (pending) events.push({label:"Esperando tu decisión",text:pending.tool});
+    const html=events.map(e=>`<li><div><b>${safe(e.label)}</b>
+      ${e.at ? `<time>${utc(e.at).slice(11)}</time>` : ""}</div>${e.text ? `<p>${safe(e.text)}</p>` : ""}</li>`).join("");
+    if (list.lastFeed!==html) {
+      const follow=list.scrollHeight-list.scrollTop-list.clientHeight<36;
+      list.innerHTML=html || "<li>Esperando el siguiente mensaje del agente…</li>";
+      list.lastFeed=html;
+      if (follow) list.scrollTop=list.scrollHeight;
+    }
+    footer.innerHTML=pending ? `<button class="primary" data-permission="${pending.token}">Revisar permiso</button>` :
+      c.live ? "<small>La vista se actualiza automáticamente. Puedes cerrarla sin detener al agente.</small>" :
+        "<small>Este turno comenzó antes de la actualización. Solo se muestran su estado y las solicitudes de permiso.</small>";
+  } else {
+    footer.innerHTML=review ? reviewResult(last,false,false) :
+      `<p>Consulta el último estado y el resultado en el historial.</p>${openButton(c,last)}`;
+  }
 }
 
 async function openDesktop(button) {
@@ -706,7 +773,8 @@ function reviewResult(a, canDraft=false, linked=true) {
     <small>${safe(specLabel(a.assignment))} · ${utc(a.updated)}</small>
     ${a.head ? `<small>Base <code title="${safe(a.base)}">${safe(a.base?.slice(0,8))}</code> → HEAD <code title="${safe(a.head)}">${safe(a.head.slice(0,8))}</code></small>` : ""}
     ${a.chat ? `<small>Chat · ${linked ? `<a href="#chat/${safe(a.chat)}"><code>${safe(a.chat)}</code></a>` : `<code>${safe(a.chat)}</code>`}</small>` : ""}
-    ${a.desktop ? desktopButton(a,false,false) : ""}
+    ${a.chat && ["starting","running"].includes(a.state) ? watchButton(a,watchedCase(a.chat)?.live) :
+      a.desktop ? desktopButton(a,false,false) : ""}
     ${a.status_note ? md.render(a.status_note,"result") : ""}
     ${report ? `${md.render(report.verdict,"review-verdict")}
       <h4>Qué hace el PR</h4>${md.render(report.summary)}
@@ -893,9 +961,9 @@ function historyFor(c, id = c.chat?.id) {
       ${a.plan ? planText(a.plan) : a.note ? md.render(a.note,"result") : ""}
       ${permissionReport(a)}</div>`).join("")}`);
 }
-modal.onclose = () => { if (location.hash.startsWith("#chat/")) history.replaceState(null,"","/"); };
+modal.onclose = () => { if (/^#(chat|live)\//.test(location.hash)) history.replaceState(null,"","/"); };
 function observation(c) {
-  const {attempts, actions, reason, permission, review, ...snapshot} = c;
+  const {attempts, actions, reason, permission, review, live, ...snapshot} = c;
   dialog("Observación local", `<p>${sources[c.source]} · ${utc(c.observed_at)}</p>
     ${fields([["Primera señal",utc(c.first_seen)],["Identidad",c.key]])}
     ${md.code(JSON.stringify(snapshot,null,2),"json")}`);
@@ -911,7 +979,7 @@ function openLink() {
     history.replaceState(null,"","/");
     return;
   }
-  if (!data || !chat.startsWith("chat/")) return;
+  if (!data || !/^(chat|live)\//.test(chat)) return;
   const byChat=a=>a.chat===chat.slice(5);
   const c = data.cases.find(item=>item.chat?.id===chat.slice(5) || item.attempts.some(byChat) || item.review?.history.some(byChat));
   if (!c) return notify("El chat no está vinculado a este panel.");
@@ -921,6 +989,9 @@ function openLink() {
   filter = ""; $("#search").value = ""; selected = c.id;
   render();
   document.body.classList.add("focused");
+  if (chat.startsWith("live/") && (review || (c.chat?.owner==="local" && c.chat.id===chat.slice(5) && active(c)))) {
+    return watchChat(chat.slice(5));
+  }
   if (review) return dialog("Review #"+review.id,reviewBadge(review)+reviewResult(review,false,false));
   historyFor(c,chat.slice(5));
 }
@@ -1096,10 +1167,11 @@ async function refresh(force=false) {
     const restored = !$("#alert").hidden;
     $("#alert").hidden = true;
     $("#updated").textContent = "Panel actualizado " + utc(Date.now()/1000).slice(11);
-    if (changed || restored) render();
+    if (changed || restored) { render(); updateWatch(); }
     if (pendingLink) { pendingLink = false; openLink(); }
   } catch (err) {
     $("#loader").hidden = true;
+    updateWatch(true);
     $("#alert").textContent = "Sin conexión al panel. Si el servidor está detenido, haz doble clic en Abrir.command en el Mac.";
     $("#alert").hidden = false;
     document.querySelectorAll("[data-review],[data-cancel-review],[data-action],[data-authorize],[data-report],[data-follow],[data-check],[data-skills],[data-permission],[data-desktop]").forEach(b=>b.disabled=true);
@@ -1197,6 +1269,16 @@ document.addEventListener("click", event => {
   if ("editSummary" in d) return editSummary(c);
   if ("skills" in d) return skillDialog();
   if (d.check) return skillDialog(c, d.check);
+  if (d.watch) return watchChat(d.watch);
+  if (d.record) {
+    const owner=watchedCase(d.record);
+    if (owner) {
+      const review=owner.review?.history.find(a=>a.chat===d.record);
+      if (review) return dialog("Review #"+review.id,reviewBadge(review)+reviewResult(review,false,false));
+      historyFor(owner,d.record);
+    }
+    return;
+  }
   if (d.desktop) return openDesktop(el);
   if (d.permission) return reviewPermission(d.permission);
   if ("access" in d) return accessHelp();

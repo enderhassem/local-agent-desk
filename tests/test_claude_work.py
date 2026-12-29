@@ -11,6 +11,7 @@ from unittest import TestCase
 from unittest.mock import patch
 import uuid
 
+from activity import Activity
 import claude_local
 from ledger import Ledger
 from server import Center
@@ -80,7 +81,14 @@ class ClaudeWork(TestCase):
             stream[0].update(tools=[],mcp_servers=[])
             del stream[1]
         if self.permission:
-            stream.insert(2,dict(type="control_request",request_id="fixture",request=self.permission))
+            stream[1]["message"]["content"].extend([
+                dict(type="thinking",thinking="private reasoning"),
+                dict(type="text",text="Checking sample"),
+                dict(type="tool_use",name="Read",input={"file_path":"private file"})])
+            stream[2:2] = [
+                dict(type="stream_event",event=dict(delta=dict(type="text_delta",text="Next step"))),
+                dict(type="stream_event",event=dict(delta=dict(type="input_json_delta",text="private"))),
+                dict(type="control_request",request_id="fixture",request=self.permission)]
         return iter(json.dumps(dict(e,session_id=chat)).encode() for e in stream)
 
     def test_evidence_only_consolidates_a_blocked_answer_and_plans_without_more_lookups(self):
@@ -208,6 +216,7 @@ class ClaudeWork(TestCase):
         self.assertEqual(args[args.index("--resume")+1],str(path))
 
     def test_claude_host_replies_to_the_exact_tool_call_and_opens_its_session(self):
+        self.job["activity"] = Activity()
         self.permission = dict(subtype="can_use_tool",tool_name="mcp__fixture__query",
                                input={"query":"SELECT 1"})
         stop = Event()
@@ -220,6 +229,11 @@ class ClaudeWork(TestCase):
                         break
                     stop.wait(.01)
                 self.assertIsNotNone(item)
+                snapshot = self.job["activity"].snapshot()
+                self.assertEqual(snapshot["draft"],"Next step")
+                progress = snapshot["events"]
+                self.assertEqual([e["text"] for e in progress],["Bash","Checking sample","Read"])
+                self.assertNotIn("private",json.dumps(progress))
                 self.assertEqual(item["tool"],self.permission["tool_name"])
                 self.assertEqual(item["arguments"],self.permission["input"])
                 decision = {k:item[k] for k in ("id","chat","attempt","token")}

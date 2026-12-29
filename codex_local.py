@@ -138,6 +138,7 @@ class RPC:
         self.p = process
         self.seq = 0
         self.ask = None
+        self.activity = None
         self.editing = False
         self.items = {}
         self.buffer = b""
@@ -227,7 +228,10 @@ class RPC:
             self.p.stdin.write((json.dumps(reply)+"\n").encode())
             self.p.stdin.flush()
             return {}  # Provider request IDs can overlap our outgoing request IDs.
-        if method == "item/started" and self.cancel and all(params.get(k)==v for k,v in self.cancel[1].items()):
+        current = self.cancel and all(params.get(k)==v for k,v in self.cancel[1].items())
+        if current and self.activity:
+            self.activity.codex(method, params)
+        if method == "item/started" and current:
             item = params["item"]
             if item.get("type") in ("commandExecution","fileChange"):
                 self.items[item["id"]] = item
@@ -529,6 +533,9 @@ def run(store, job, stop, client=None):
                         denied.append(tool)
                     return allowed
                 rpc.ask, rpc.editing = ask, implement
+                rpc.activity = job.get("activity")
+                if rpc.activity:
+                    rpc.activity.desktop = not legacy
                 # A real investigation or implementation can outlive the startup timeout.
                 rpc.deadline = float("inf")
             finished, text = rpc.wait(chat, tid, stop)
