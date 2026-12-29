@@ -69,13 +69,14 @@ const caseTag = (c, current) => c.historical ? tag("history", c.status==="failed
   : c.status === "working" ? tag(current.state, current.label) : tag(c.status);
 const active = c => ["active","starting","running"].includes(c.chat?.state);
 const waiting = c => c.pending || c.claims?.some(s=>s.state==="blocked") || c.status === "decision";
-const needs = c => waiting(c) || c.workflow?.state === "incomplete" || ["unknown","failed","blocked","cancelled"].includes(c.chat?.state);
+const needs = c => c.permission || waiting(c) || c.workflow?.state === "incomplete" || ["unknown","failed","blocked","cancelled"].includes(c.chat?.state);
 const checkName = attempt => attempt?.action?.startsWith("check_") ? stages[attempt.action.slice(6)] : "";
 const phase = c => c.workflow && c.workflow.state !== "stale" ? c.workflow.stage
   : active(c) && !checkName(c.attempts[0]) && c.stage === "detected" ? "investigating" : c.stage;
 const atCutoff = c => c.historical && (!c.workflow || c.workflow.state === "stale");
 const stageLabel = c => atCutoff(c) ? "Etapa al corte" : ["decision","authorized"].includes(c.workflow?.state) ? "Etapa pendiente" : "Etapa actual";
 function stageState(c) {
+  if (c.permission) return "blocked";
   if (c.stage === "validated") return "validated";
   if (atCutoff(c) || c.support?.closed) return "unconfirmed";
   if (["authorized","review"].includes(c.workflow?.state)) return "pending";
@@ -249,6 +250,12 @@ function render() {
     ${data.native ? '<button class="secondary" data-skills>Skills</button>' : ""}
     <button class="secondary" data-access>Conexiones</button>
     ${data.interactive ? '<button class="primary" data-report>+ Registrar fallo</button>' : ""}</div>`;
+  $("#permissions").innerHTML = data.cases.filter(c=>c.permission).map(c=>`
+    <div class="permission-banner">
+      <div><strong>${safe(providerNames[c.permission.provider])} solicita permiso</strong>
+        <div>${safe(c.title)} · <code>${safe(c.permission.tool)}</code></div></div>
+      <button class="secondary" data-permission="${c.permission.token}">Revisar permiso</button>
+    </div>`).join("");
   const visible = data.cases.filter(matchesLinear);
   const followed = followedCases(data.cases);
   const cardsFor = i => i === FOLLOWING ? followed : visible.filter(c => inView(c,i));
@@ -409,6 +416,7 @@ async function save(c, path, extra) {
 }
 
 function flowSummary(c) {
+  if (c.permission) return "Permiso pendiente · " + c.permission.tool;
   const check = checkName(c.attempts[0]);
   if (check && active(c)) return "Comprobando · " + check;
   const w = c.workflow;
@@ -449,7 +457,7 @@ function permissionReport(attempt, resume=false) {
   return `<div class="permission-report">
     ${tools.length ? `<strong>${tools.length===1 ? "Permiso denegado" : "Permisos denegados"}</strong>
       ${tools.map(tool=>`<code>${safe(tool)}</code>`).join("")}` : ""}
-    ${resume ? "<small>Revisa el acceso en Claude Code. Al continuar se usará el mismo chat.</small>" : ""}
+    ${resume ? "<small>Al continuar se usará el mismo chat. Revisa las nuevas solicitudes de permiso en el panel.</small>" : ""}
     ${answer ? `<details class="partial-answer"><summary>Respuesta parcial · Intento #${attempt.id}</summary>
       ${partialAnswer(answer)}</details>` : ""}
   </div>`;
@@ -613,6 +621,52 @@ function editSummary(c) {
   };
 }
 
+function openButton(c, attempt) {
+  if (!data.native || !attempt?.desktop || c.chat?.owner==="monitor") return "";
+  const app = attempt.assignment.provider==="claude" ? "Claude Desktop" : "Codex";
+  return `<button class="secondary open-desktop" data-desktop="${safe(attempt.chat)}" data-owner="${c.id}"
+    ${c.locked ? 'disabled title="Espera a que termine el turno activo"' : ""}>${icon("open")}Abrir en ${app}</button>`;
+}
+
+async function openDesktop(button) {
+  const {owner:id,desktop:chat} = button.dataset;
+  button.disabled = true;
+  try {
+    await api("/api/desktop",{id,chat});
+    notify("Se solicitó abrir el chat en la aplicación del Mac.");
+  } catch (error) { notify(error.message); }
+  finally { button.disabled = false; }
+}
+
+function reviewPermission(token) {
+  const c = data.cases.find(item=>item.permission?.token===token);
+  if (!c) return notify("La solicitud ya no está activa.");
+  const {id,attempt,chat,provider,tool,arguments:args,expires,partial} = c.permission;
+  const scope = provider==="codex" && tool==="Permisos para este turno" ? "Autorizar este turno" : "Autorizar una vez";
+  dialog("Permiso pendiente", `<div class="permission-review">
+    <p><b>${safe(c.title)}</b><br>${safe(providerNames[provider])} · Intento #${attempt} · Hasta ${utc(expires)}</p>
+    <code class="history-id">${safe(chat)}</code>
+    ${partial ? `<details><summary>Avance del agente</summary><pre>${safe(partial)}</pre></details>` : ""}
+    <h3>${safe(tool)}</h3><pre dir="ltr">${safe(JSON.stringify(args,null,2))}</pre>
+    <p>Revisa la operación completa. Tu decisión se envía al turno en espera de este chat. No cambia los permisos guardados.</p>
+    <div class="actions"><button class="secondary" data-deny>Denegar</button>
+      <button class="primary" data-allow>${scope}</button></div>
+    <p role="alert"></p></div>`);
+  const box=modal.querySelector(".permission-review");
+  async function decide(allow) {
+    box.querySelectorAll("button").forEach(b=>b.disabled=true);
+    try {
+      await api("/api/permission",{id,attempt,chat,token,allow});
+      if (box.isConnected) modal.close();
+      notify(allow ? "Autorización enviada al mismo chat" : "Permiso denegado");
+    } catch (error) {
+      box.querySelector("[role=alert]").textContent=error.message;
+    } finally { await refresh(true); }
+  }
+  box.querySelector("[data-allow]").onclick=()=>decide(true);
+  box.querySelector("[data-deny]").onclick=()=>decide(false);
+}
+
 function detail(c) {
   const s = c.scope, last = c.attempts[0];
   const brief = caseText(c);
@@ -658,6 +712,7 @@ function detail(c) {
         `<div class="work-copy"><strong>${icon("agent")} ${safe(c.project)}</strong>
         <small>Shell y MCP del perfil local · Copia por caso</small><code>${safe(c.repo)}</code></div>` : ""}
       ${problem && last.note!==brief.blocked ? `<div class="result red" role="status">${md.render(last.note)}</div>` : ""}
+      ${c.permission ? `<button class="primary" data-permission="${c.permission.token}">Revisar permiso</button>` : ""}
       ${permissionReport(last, launch==="resume" && !dirty)}
       ${quick ? `<div class="quick-start">
         ${picker(c)}
@@ -691,6 +746,7 @@ function detail(c) {
       <div class="chat-head">${icon("agent")} ${safe(providerNames[c.chat?.assignment?.provider] || (c.chat?"Chat":"Agente"))} ${c.chat ? tag(c.chat.state) : '<span class="tag gray">Sin sesión</span>'}</div>
       ${c.chat ? `<small class="applied">${c.chat.owner==="monitor"?"Fuente":last?.effective?"Verificado":"Solicitado"} · ${safe(specLabel(c.chat.assignment))}</small>` : ""}
       ${c.chat?.id ? `<a class="thread-id" href="#chat/${c.chat.id}" data-chat>${safe(c.chat.id)}${icon("open")}</a>` : ""}
+      ${openButton(c,last)}
       ${last?.verified ? `<div class="proof">${icon("done")}ID y turno verificados · ${utc(last.verified).slice(11)}</div>` : ""}
       ${!problem && last?.note && !((c.workflow || checkName(last)) && last.state==="completed") ? md.render(last.note,"result") : ""}
       ${!quick && available.reason ? `<p class="agent-info">${safe(available.reason)}</p>` : ""}
@@ -734,12 +790,13 @@ function historyFor(c, id = c.chat?.id) {
       <small>Inicio · ${utc(a.started)}</small><small>Último cambio · ${utc(a.updated)}</small>
       ${a.turn ? `<small>Turno · <code>${safe(a.turn)}</code></small>` : ""}
       ${a.verified ? `<small>Lectura verificada · ${utc(a.verified)}</small>` : ""}
+      ${openButton(c,a)}
       ${a.plan ? planText(a.plan) : a.note ? md.render(a.note,"result") : ""}
       ${permissionReport(a)}</div>`).join("")}`);
 }
 modal.onclose = () => { if (location.hash.startsWith("#chat/")) history.replaceState(null,"","/"); };
 function observation(c) {
-  const {attempts, actions, reason, ...snapshot} = c;
+  const {attempts, actions, reason, permission, ...snapshot} = c;
   dialog("Observación local", `<p>${sources[c.source]} · ${utc(c.observed_at)}</p>
     ${fields([["Primera señal",utc(c.first_seen)],["Identidad",c.key]])}
     ${md.code(JSON.stringify(snapshot,null,2),"json")}`);
@@ -934,7 +991,7 @@ async function refresh(force=false) {
     $("#loader").hidden = true;
     $("#alert").textContent = "Sin conexión al panel. Si el servidor está detenido, haz doble clic en Abrir.command en el Mac.";
     $("#alert").hidden = false;
-    document.querySelectorAll("[data-action],[data-authorize],[data-report],[data-follow],[data-check],[data-skills]").forEach(b=>b.disabled=true);
+    document.querySelectorAll("[data-action],[data-authorize],[data-report],[data-follow],[data-check],[data-skills],[data-permission],[data-desktop]").forEach(b=>b.disabled=true);
   } finally {
     loading = false;
     if (pendingRefresh) { pendingRefresh = false; refresh(true); }
@@ -1023,6 +1080,8 @@ document.addEventListener("click", event => {
   if ("editSummary" in d) return editSummary(c);
   if ("skills" in d) return skillDialog();
   if (d.check) return skillDialog(c, d.check);
+  if (d.desktop) return openDesktop(el);
+  if (d.permission) return reviewPermission(d.permission);
   if ("access" in d) return accessHelp();
   if ("report" in d) return reportDag();
   if ("dismiss" in d) return modal.close();

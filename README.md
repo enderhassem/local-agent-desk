@@ -40,11 +40,17 @@ The first investigation creates a shallow Git checkout under `.control/personal/
 
 The SQLite ledger reserves at most five concurrent or uncertain jobs. Restarting never starts old work. Chat continuation has no panel time limit, but depends on provider retention, matching identity and a verified inactive turn. External monitor chats are observational.
 
-## Claude investigations
+## Native investigation and planning
 
-Investigations and plans use Claude Code with `dontAsk`, a limited set of built-in tools and a per-process guard for the read MCP calls listed in [claude_local.py](claude_local.py). This supports lookups that Claude's plan mode would reject when a server omits the read-only hint. Use a trusted profile with read-only shell permissions and a BigQuery connector that enforces read-only SQL. SQL execution still requires an existing grant in the local profile. The panel does not grant SQL access or change global settings.
+Investigations and plans use Claude Code with interactive permission requests, a limited set of built-in tools and a per-process guard for the read MCP calls listed in [claude_local.py](claude_local.py). This supports lookups that Claude's plan mode would reject when a server omits the read-only hint. Use a trusted profile with read-only shell permissions and a BigQuery connector that enforces read-only SQL. The provider applies your existing grants and denies first. A tool approval cannot grant access to a database or override an administrator restriction.
 
-If Claude finishes a turn with a permission denial, the panel shows the tool names and the partial response in the case and chat history. **Verificar ID** can recover an older blocked response when the transcript through that turn matches its original receipt. Use **Continuar y preparar plan** after resolving access. The blocked attempt stays in history, and only a completed investigation can start the planning turn.
+### Review a permission or open a chat
+
+- In native repository mode, **Revisar permiso** shows the waiting case, chat, tool and exact input. **Autorizar una vez** or **Denegar** answers the running CLI directly. Codex permission profiles are labeled **Autorizar este turno** because they last for the turn. The panel never edits your settings. Requests expire after 15 minutes and cannot be replayed after cancellation or a restart.
+- Claude Code sends tool requests through its streaming CLI. The [Codex app-server](https://developers.openai.com/codex/app-server) supports command, network, permission and implementation file prompts here, plus simple confirmations. Requests that need credentials or more form input require the native client. An earlier denial cannot be approved retroactively. Expand **Respuesta parcial** and choose **Continuar y preparar plan** on a resumable investigation to request the remaining work in the same chat.
+- In the case or its history, **Abrir en Claude Desktop** uses the [Claude CLI handoff](https://code.claude.com/docs/en/desktop#move-a-cli-session-into-desktop) with the session ID in the case checkout. This requires Claude Code 2.1.285 or later, Desktop and a compatible Claude subscription. **Abrir en Codex** uses the [registered thread link](https://developers.openai.com/codex/app/commands). The buttons request an app launch for a verified, idle local session without sending a prompt. The panel cannot confirm which window was shown.
+
+The case and chat history keep the names of declined tools and the verified partial response. For an older Claude denial, **Verificar ID** can recover the response when the transcript through that turn matches its original receipt. Only a completed investigation can start the planning turn.
 
 If you continued a blocked investigation in Claude Code, let that turn finish and close the interactive session first. The panel checks `claude agents --json` before resuming. Only an explicit investigation resume can accept a later completed turn in the same conversation after verifying the saved transcript prefix. Planning and implementation still require the exact latest receipt.
 

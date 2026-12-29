@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 import fcntl
+import approvals
 import claims
 import json
 import planning
@@ -48,6 +49,7 @@ class Ledger:
         self.catalog = dict(SUPPORTED)
         self.checked = set()
         self.interactive = False
+        self.permissions = approvals.Inbox()
         self.repo, self.github = None, set()
         self.codex_route = None
         self.claude = None
@@ -314,7 +316,10 @@ class Ledger:
             return None
         run = db.execute("SELECT * FROM runs WHERE attempt=?", (row["id"],)).fetchone()
         # Before selections existed the only launcher was Codex Astra max.
-        return dict(row, **Ledger._partial(db, row), assignment=json.loads(run["spec"]) if run else dict(DEFAULT),
+        desktop = bool(row["chat"] and row["verified"] and run
+                       and (run["receipt"] or "").startswith(("native:", "cli-local:")))
+        return dict(row, desktop=desktop, **Ledger._partial(db, row),
+                    assignment=json.loads(run["spec"]) if run else dict(DEFAULT),
                     effective=bool(run and run["effective"]), legacy=not run)
 
     @staticmethod
@@ -865,7 +870,7 @@ class Ledger:
                            (receipt,job["id"]))
             previous = turn or last["turn"]
             if denied_tools is not None or partial_answer is not None:
-                require(state == "blocked" and verified and previous and job["assignment"]["provider"] == "claude")
+                require(state == "blocked" and verified and previous and job["assignment"]["provider"] in ("claude","codex"))
                 self._save_partial(db, job["id"], denied_tools, partial_answer)
             follow = False
             if (job.get("workflow") == planning.WORKFLOW and job["action"] in planning.LAUNCHES

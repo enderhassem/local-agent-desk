@@ -10,6 +10,7 @@ import os
 import planning
 from pathlib import Path
 import pwd
+import queue
 import re
 import secrets
 import subprocess
@@ -403,13 +404,13 @@ def command(directory, spec, chat, resume, service):
 
 def project_command(directory, repo, spec, chat, resume, implement):
     # Use the local CLI's profile, settings, skills, MCP servers and permission rules.
-    # A headless turn cannot approve a new permission prompt on the user's behalf.
     # --print otherwise auto-starts project .mcp.json, even from an untrusted PR.
-    mode = "acceptEdits" if implement else "dontAsk"
+    mode = "acceptEdits" if implement else "default"
     args = [str(BINARY), "--print", "--output-format","stream-json", "--verbose",
             "--setting-sources","user",
             "--model",spec["model"], "--effort",spec["effort"], "--permission-mode",mode,
-            "--permission-prompts","none", "--prompt-suggestions","false",
+            "--input-format","stream-json","--permission-prompts","host",
+            "--permission-prompt-tool","stdio","--prompt-suggestions","false",
             "--system-prompt-snapshot","off"]
     if not implement:
         args.extend(investigation_flags())
@@ -417,13 +418,90 @@ def project_command(directory, repo, spec, chat, resume, implement):
         args += ["--resume",str(transcript(directory,chat,True,repo))]
     else:
         args += ["--session-id",chat, "--name",datetime.now().strftime("%Y-%m-%d %H:%M: Guardia")]
+    return args, project_environment()
+
+
+def project_environment():
     # Let Claude authenticate itself. Do not inherit a server API key or endpoint override.
     env = {key:os.environ[key] for key in ("HOME","LANG","TMPDIR","SSH_AUTH_SOCK") if key in os.environ}
     env["USER"] = pwd.getpwuid(os.getuid()).pw_name
     env["PATH"] = os.pathsep.join([os.environ.get("PATH",os.defpath), str(BINARY.parent),
                                    "/opt/homebrew/bin","/usr/local/bin"])
     env["DISABLE_AUTOUPDATER"] = "1"
-    return args, env
+    return env
+
+
+def stream_turn(proc, prompt, chat, stop, ask):
+    """Keep stdin open to answer Claude Code's can_use_tool requests on the same turn."""
+    lines = queue.Queue()
+    errors = bytearray()
+
+    def drain():
+        try:
+            for line in proc.stdout:
+                lines.put(line)
+        finally:
+            lines.put(None)
+
+    def stderr():
+        for line in proc.stderr:
+            errors.extend(line[:max(0,4096-len(errors))])
+
+    def send(obj):
+        proc.stdin.write((json.dumps(obj)+"\n").encode())
+        proc.stdin.flush()
+
+    readers = [threading.Thread(target=fn,daemon=True) for fn in (drain,stderr)]
+    for thread in readers:
+        thread.start()
+    events, answered, latest = [], set(), ""
+    try:
+        send(dict(type="user",session_id=chat,parent_tool_use_id=None,
+                  message=dict(role="user",content=prompt)))
+        while not stop.is_set():
+            try:
+                line = lines.get(timeout=.2)
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            event = json.loads(line)
+            kind = event.get("type")
+            if kind == "control_request":
+                request = event["request"]
+                key = event["request_id"]
+                tool, args = request.get("tool_name"), request.get("input")
+                valid = (request.get("subtype")=="can_use_tool" and key not in answered
+                         and isinstance(tool,str) and tool not in ("AskUserQuestion","ExitPlanMode")
+                         and isinstance(args,dict) and event.get("session_id",chat)==chat
+                         and any(e.get("subtype")=="init" and e.get("session_id")==chat for e in events))
+                answered.add(key)
+                allow = valid and ask(tool,args,latest)
+                reply = (dict(behavior="allow",updatedInput=args) if allow else
+                         dict(behavior="deny",message="No se concedió permiso para esta operación."))
+                if not stop.is_set():
+                    send(dict(type="control_response",response=dict(subtype="success",request_id=key,response=reply)))
+            elif kind in ("system","assistant","result"):
+                events.append(event)
+                if kind=="assistant" and not event.get("parent_tool_use_id"):
+                    for part in event.get("message",{}).get("content",[]):
+                        if part.get("type")=="text":
+                            latest = part["text"]
+                if kind=="result":
+                    proc.stdin.close()
+        if not stop.is_set():
+            proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        for thread in readers:
+            thread.join(timeout=1)
+    return events,bytes(errors)
 
 
 def run(store, job, stop):
@@ -497,26 +575,34 @@ def run(store, job, stop):
                                       stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:
                     started = True
                     store.update(job,"running")
-                    deadline = time.monotonic() + TIMEOUT
-                    payload = prompt.encode() if native or store.demo or is_plan else b"Evaluar la senal autorizada de este turno."
-                    while True:
-                        try:
-                            out,err = proc.communicate(payload, timeout=.2)
-                            break
-                        except subprocess.TimeoutExpired:
-                            payload = None
-                            if stop.is_set() or (not repo and time.monotonic() >= deadline):
-                                proc.terminate()  # Only the exact child owned by this turn.
-                                proc.communicate(timeout=5)
-                                if stop.is_set():
-                                    store.update(job,"cancelled",note="Se detuvo el proceso local de Claude.")
-                                    return
-                                raise TimeoutError()
+                    if repo:
+                        def ask(tool, args, partial):
+                            return store.permissions.ask(store,job,chat,stop,tool,args,partial)
+                        events,err = stream_turn(proc,prompt,chat,stop,ask)
+                        if stop.is_set():
+                            store.update(job,"cancelled",note="Se detuvo el proceso local de Claude.")
+                            return
+                    else:
+                        deadline = time.monotonic() + TIMEOUT
+                        payload = prompt.encode() if native or store.demo or is_plan else b"Evaluar la senal autorizada de este turno."
+                        while True:
+                            try:
+                                out,err = proc.communicate(payload, timeout=.2)
+                                break
+                            except subprocess.TimeoutExpired:
+                                payload = None
+                                if stop.is_set() or (time.monotonic() >= deadline):
+                                    proc.terminate()  # Only the exact child owned by this turn.
+                                    proc.communicate(timeout=5)
+                                    if stop.is_set():
+                                        store.update(job,"cancelled",note="Se detuvo el proceso local de Claude.")
+                                        return
+                                    raise TimeoutError()
+                        events = [json.loads(line) for line in out.splitlines() if line.strip()]
             finally:
                 if service:
                     service.shutdown()
                     worker.join()
-            events = [json.loads(line) for line in out.splitlines() if line.strip()]
             if native and (proc.returncode or (events and events[-1].get("is_error"))):
                 message = refusal(events, err)
                 if message:
