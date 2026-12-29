@@ -77,6 +77,7 @@ class Ledger:
             if not passive:
                 db.executescript("""
                     BEGIN IMMEDIATE;
+                    CREATE TABLE IF NOT EXISTS follows(scope TEXT PRIMARY KEY);
                     CREATE TABLE IF NOT EXISTS choices(problem TEXT PRIMARY KEY, spec TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS runs(attempt INTEGER PRIMARY KEY, spec TEXT NOT NULL,
                         effective INTEGER NOT NULL DEFAULT 0, receipt TEXT);
@@ -143,6 +144,9 @@ class Ledger:
                 linked = db.execute("""SELECT cases.* FROM cases JOIN support ON cases.id=support.problem
                                        WHERE thread=?""", (support["thread"],)).fetchone()
                 if linked:
+                    if linked["scope_key"].startswith("thread/") and key.startswith("issue/"):
+                        # Keep one star even if both the thread and the issue were followed.
+                        db.execute("UPDATE OR REPLACE follows SET scope=? WHERE scope=?", (key, linked["scope_key"]))
                     if row and row["id"] != linked["id"]:
                         require(linked["scope_key"].startswith("thread/"), "Hilo ya vinculado")
                         # Independent Slack and Linear snapshots may arrive before a producer
@@ -281,10 +285,17 @@ class Ledger:
         return None
 
     @staticmethod
-    def _case(db, pid, revision):
+    def _visible_case(db, pid):
         require(pid != PROBE)
         row = db.execute("SELECT * FROM cases WHERE id=?", (pid,)).fetchone()
-        if not row or row["revision"] != revision or row["scope_key"].startswith("alias/"):
+        if not row or row["scope_key"].startswith("alias/"):
+            raise Conflict("El caso cambió. Actualiza antes de continuar.")
+        return row
+
+    @classmethod
+    def _case(cls, db, pid, revision):
+        row = cls._visible_case(db, pid)
+        if row["revision"] != revision:
             raise Conflict("El caso cambió. Actualiza antes de continuar.")
         return row
 
@@ -550,6 +561,9 @@ class Ledger:
         with self.db() as db:
             used = self.used(db)
             dates = self.origin_dates(db)
+            followed = set()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='follows'").fetchone():
+                followed = {r[0] for r in db.execute("SELECT scope FROM follows")}
             statuses = {}
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='linear_statuses'").fetchone():
                 statuses = {r["scope_key"]:r for r in db.execute("SELECT * FROM linear_statuses")}
@@ -585,7 +599,9 @@ class Ledger:
                         card.update(linear_status=external["name"], linear_status_at=utc(external["observed"]))
                     elif "linear_status" in card:
                         card["linear_status_at"] = card["observed_at"]
-                card["origin_at"] = dates.get(origin_key(row["scope_key"]))
+                scope = origin_key(row["scope_key"])
+                card["following"] = scope in followed
+                card["origin_at"] = dates.get(scope)
                 if not card["origin_at"] and support and support["thread"]:
                     card["origin_at"] = dates.get("thread/" + support["thread"])
                     if card["origin_at"]:
@@ -621,6 +637,15 @@ class Ledger:
                 cards.append(card)
         return dict(demo=self.demo, used=used, capacity=CAPACITY, cases=cards, check=check, workflow=planning.WORKFLOW,
                     catalog=self.catalog, checked=sorted(self.checked), default=DEFAULT)
+
+    def set_following(self, pid, following):
+        require(self.interactive and type(following) is bool)
+        with self.db(True) as db:
+            scope = origin_key(self._visible_case(db, pid)["scope_key"])
+            if following:
+                db.execute("INSERT OR IGNORE INTO follows VALUES (?)", (scope,))
+            else:
+                db.execute("DELETE FROM follows WHERE scope=?", (scope,))
 
     def edit_summary(self, pid, revision, version, fields, note):
         require(self.interactive)
