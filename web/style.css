@@ -450,3 +450,13 @@ dialog:has(.skill-editor) { width: min(700px, 94vw) }
 .skill-editor textarea { font-family: ui-monospace, monospace }
 .skill-editor textarea[hidden] { display: none }
 .skill-editor [role=status] { font-size: 13px; color: var(--muted) }
+
+.permission-banner { background:#fff9ef; border:1px solid #f2d9a6; border-radius:12px; padding:14px; margin:14px 0; overflow-wrap:anywhere }
+.permission-banner { color:#82480c; display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; font-size:14px }
+.permission-banner > div { flex:1 1 220px; min-width:0 }
+.permission-review pre { max-height:40dvh; overflow:auto; overflow-wrap:anywhere; unicode-bidi:plaintext }
+.permission-review .actions { position:sticky; bottom:-23px; padding:12px 0; background:white }
+.permission-review details { margin-top:12px }
+.permission-review [role=alert] { color:#ab253d }
+.open-desktop { display:flex; gap:6px; align-items:center; margin-top:10px; min-height:40px; font-size:13px }
+.open-desktop svg { width:16px; height:16px }

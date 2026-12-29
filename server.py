@@ -94,7 +94,10 @@ class Center:
                 data["interactive"] = self.store.interactive
                 data["native"] = bool(self.store.repo)
                 if self.store.interactive:
+                    pending = self.store.permissions.snapshot()
                     for card in data["cases"]:
+                        if card["id"] in pending:
+                            card["permission"] = pending[card["id"]]
                         card["destinations"] = comments.destinations(card)
                 data["claudeCode"] = native
                 data["passive"] = not (self.store.allowed or self.store.interactive)
@@ -104,6 +107,33 @@ class Center:
                     self.checked_probe = True
                     threading.Thread(target=self.refresh_codex, daemon=True).start()
             return data
+
+    def desktop(self, body):
+        require(self.store.repo and isinstance(body,dict) and set(body)=={"id","chat"})
+        pid, chat = body["id"], body["chat"]
+        require(matches("[0-9a-f]{32}",pid) and valid_uuid(chat))
+        with self.lock, self.store.db() as db:
+            case = self.store._visible_case(db,pid)
+            job = self.store._attempt(db,db.execute("""SELECT * FROM attempts
+                WHERE problem=? AND chat=? ORDER BY id DESC LIMIT 1""",(pid,chat)).fetchone())
+            if (not job or not job["desktop"] or case["monitor_id"] or pid in self.stops
+                    or self.store._locked(case, self.store.latest(db,pid))):
+                raise Conflict("Abre un chat local verificado cuando el agente haya terminado.")
+            cwd = Path(self.store._checkout(pid))
+            if not cwd.is_dir() or cwd.resolve()!=self.store.root.resolve()/"repos"/pid:
+                raise Conflict("No se encuentra la copia local del caso.")
+            if job["assignment"]["provider"] == "claude":
+                args = [str(claude_local.BINARY),"--desktop","--resume",chat]
+                env = claude_local.project_environment()
+            else:
+                args = ["/usr/bin/open","codex://threads/"+chat]
+                env = None
+            try:
+                subprocess.run(args,cwd=cwd,env=env,timeout=12,check=True,
+                               stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            except (OSError,subprocess.SubprocessError):
+                raise Conflict("No se confirmó la apertura. Comprueba la aplicación y tu cuenta local.") from None
+        return {"requested":True}
 
     def report_dag(self, body):
         """A new observation by the operator cannot replace or refresh an imported case."""
@@ -323,7 +353,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(403, {"error": "Acceso denegado."})
         if self.path not in ("/api/action","/api/assignment","/api/request","/api/decision",
                              "/api/trial","/api/report-dag","/api/summary","/api/comment",
-                             "/api/following","/api/skills"):
+                             "/api/following","/api/skills","/api/desktop","/api/permission"):
             return self.respond(404, {"error": "Ruta desconocida"})
         try:
             require(self.headers.get_all("Content-Type") == ["application/json"])
@@ -332,7 +362,15 @@ class Handler(BaseHTTPRequestHandler):
             require(0 < length <= {"/api/report-dag":1024, "/api/comment":32768,
                                    "/api/summary":8*1024*1024, "/api/skills":8*1024*1024}.get(self.path, 512))
             body = json.loads(self.rfile.read(length))
-            if self.path == "/api/skills":
+            if self.path == "/api/desktop":
+                result = self.server.center.desktop(body)
+            elif self.path == "/api/permission":
+                store = self.server.center.store
+                require(store.interactive and store.repo)
+                if not store.permissions.answer(store,body):
+                    raise Conflict("La solicitud ya no está activa. Actualiza el panel.")
+                result = {"answered":True}
+            elif self.path == "/api/skills":
                 require(isinstance(body, dict) and set(body) == {"stage","version","body"})
                 result = self.server.center.store.edit_skill(**body)
             elif self.path == "/api/comment":

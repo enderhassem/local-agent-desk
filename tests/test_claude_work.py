@@ -1,4 +1,5 @@
 """Native Claude workflow with the CLI and its transcript in a disposable profile."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
 import os
@@ -12,6 +13,7 @@ import uuid
 
 import claude_local
 from ledger import Ledger
+from server import Center
 import planning
 from test_center import sample
 
@@ -31,7 +33,7 @@ class ClaudeWork(TestCase):
         self.start = fixtures.enter_context(patch("claude_local.subprocess.Popen"))
         proc = self.start.return_value.__enter__.return_value
         proc.returncode = 0
-        proc.communicate.side_effect = self.respond
+        proc.stdout.__iter__.side_effect = self.respond
         self.store = Ledger(self.root/"board")
         self.store.interactive = True
         self.store.claude = claude_local.ClaudeCode()
@@ -43,6 +45,7 @@ class ClaudeWork(TestCase):
         self.repo.mkdir(parents=True)
         self.denied = False
         self.plan_call = 2
+        self.permission = None
 
     def transcript_path(self, cwd, chat):
         project = re.sub("[^A-Za-z0-9]","-",str(cwd.resolve()))
@@ -50,7 +53,7 @@ class ClaudeWork(TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
 
-    def respond(self, prompt, timeout):
+    def respond(self):
         args, options = self.start.call_args.args[0], self.start.call_args.kwargs
         if "--resume" in args:
             path = Path(args[args.index("--resume")+1])
@@ -76,7 +79,9 @@ class ClaudeWork(TestCase):
         if "--tools" in args and not args[args.index("--tools")+1] and "--strict-mcp-config" in args:
             stream[0].update(tools=[],mcp_servers=[])
             del stream[1]
-        return "\n".join(json.dumps(dict(e,session_id=chat)) for e in stream).encode(), b""
+        if self.permission:
+            stream.insert(2,dict(type="control_request",request_id="fixture",request=self.permission))
+        return iter(json.dumps(dict(e,session_id=chat)).encode() for e in stream)
 
     def test_evidence_only_consolidates_a_blocked_answer_and_plans_without_more_lookups(self):
         self.plan_call = 3
@@ -102,7 +107,7 @@ class ClaudeWork(TestCase):
         self.assertIsNotNone(plan,self.store.board()["cases"][0]["attempts"])
         claude_local.run(self.store,plan,Event())
         proc = self.start.return_value.__enter__.return_value
-        prompt = proc.communicate.call_args.args[0].decode()
+        prompt = json.loads(proc.stdin.write.call_args.args[0])["message"]["content"]
         self.assertIn("Verify the input with the local tools", prompt)
         self.assertIn("Resultado de prueba.", prompt)
         card = self.store.board()["cases"][0]
@@ -115,7 +120,7 @@ class ClaudeWork(TestCase):
         attempts = self.store.board()["cases"][0]["attempts"]
         self.assertEqual([(t["state"], t["chat"]) for t in attempts],[("completed",plan["chat"])]*3)
         self.assertEqual(len({t["turn"] for t in attempts}),3)
-        for call, mode in zip(self.start.call_args_list,["dontAsk","dontAsk","acceptEdits"]):
+        for call, mode in zip(self.start.call_args_list,["default","default","acceptEdits"]):
             args = call.args[0]
             self.assertEqual(call.kwargs["cwd"],self.repo)
             self.assertNotIn("ANTHROPIC_API_KEY",call.kwargs["env"])
@@ -124,7 +129,7 @@ class ClaudeWork(TestCase):
             self.assertNotIn("--strict-mcp-config",args)
             self.assertNotIn("--safe-mode",args)
             self.assertNotIn("--dangerously-skip-permissions",args)
-            if mode == "dontAsk":
+            if mode == "default":
                 tools = args[args.index("--tools")+1].split(",")
                 self.assertIn("Read", tools)
                 self.assertTrue({"Edit","Write","Agent"}.isdisjoint(tools))
@@ -196,3 +201,36 @@ class ClaudeWork(TestCase):
         self.assertEqual(plan["chat"],chat)
         args = self.start.call_args.args[0]
         self.assertEqual(args[args.index("--resume")+1],str(path))
+
+    def test_claude_host_replies_to_the_exact_tool_call_and_opens_its_session(self):
+        self.permission = dict(subtype="can_use_tool",tool_name="mcp__fixture__query",
+                               input={"query":"SELECT 1"})
+        stop = Event()
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(claude_local.run,self.store,self.job,stop)
+            try:
+                for _ in range(200):
+                    item = self.store.permissions.snapshot().get(self.pid)
+                    if item or future.done():
+                        break
+                    stop.wait(.01)
+                self.assertIsNotNone(item)
+                self.assertEqual(item["tool"],self.permission["tool_name"])
+                self.assertEqual(item["arguments"],self.permission["input"])
+                decision = {k:item[k] for k in ("id","chat","attempt","token")}
+                self.assertTrue(self.store.permissions.answer(self.store,dict(decision,allow=True)))
+                plan = future.result(timeout=5)
+            finally:
+                stop.set()
+        proc = self.start.return_value.__enter__.return_value
+        reply = json.loads(proc.stdin.write.call_args.args[0])["response"]
+        self.assertEqual(reply["request_id"],"fixture")
+        self.assertEqual(reply["response"],dict(behavior="allow",updatedInput=self.permission["input"]))
+        self.permission = None
+        claude_local.run(self.store,plan,Event())
+        with patch.object(Center,"refresh_codex"), patch("server.subprocess.run") as launch:
+            center = Center(self.store)
+            center.desktop(dict(id=self.pid,chat=self.transcript.stem))
+            self.assertEqual(launch.call_args.args[0],[str(claude_local.BINARY),"--desktop","--resume",
+                                                     self.transcript.stem])
+            self.assertEqual(launch.call_args.kwargs["cwd"],self.repo)

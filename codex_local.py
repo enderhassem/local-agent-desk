@@ -133,10 +133,13 @@ def fixture_server(spec=DEFAULT):
 
 
 class RPC:
-    """Synchronous client for one turn, with bounded waits and no approval handlers."""
+    """Synchronous client. Only the active native turn has a permission host."""
     def __init__(self, process):
         self.p = process
         self.seq = 0
+        self.ask = None
+        self.editing = False
+        self.items = {}
         self.buffer = b""
         self.completed = {}
         self.messages = {}
@@ -151,6 +154,57 @@ class RPC:
         self.p.stdin.write((json.dumps(obj) + "\n").encode())
         self.p.stdin.flush()
         return self.seq
+
+    def approval(self, method, params):
+        if not self.ask or not self.cancel:
+            raise Blocked("Se recibió una solicitud fuera del turno activo.")
+        expected = self.cancel[1]
+        if params.get("threadId") != expected["threadId"] or params.get("turnId") != expected["turnId"]:
+            raise Blocked("La solicitud no corresponde al chat y turno activos.")
+        item = self.items.get(params.get("itemId"), {})
+        partial = self.messages.get((expected["threadId"],expected["turnId"]), "")
+
+        def ask(name, detail, supported=True):
+            return self.ask(name,detail,partial,supported)
+
+        if method=="item/commandExecution/requestApproval":
+            detail = {k:params[k] for k in ("command","cwd","reason","environmentId","networkApprovalContext","additionalPermissions")
+                      if params.get(k)}
+            if not detail.get("command") and item.get("command"):
+                detail["command"] = item["command"]
+            supported = (("command" in detail or "networkApprovalContext" in detail)
+                         and (params.get("kind") or "command")=="command"
+                         and "accept" in (params.get("availableDecisions") or ["accept"]))
+            granted = ask("Red" if params.get("networkApprovalContext") else "Shell",detail,supported)
+        elif method=="item/fileChange/requestApproval":
+            supported = self.editing and not params.get("grantRoot") and bool(item.get("changes"))
+            granted = ask("Cambios en archivos",item.get("changes"),supported)
+        elif method=="item/permissions/requestApproval":
+            profile = params["permissions"]
+            files = profile.get("fileSystem") or {}
+            writes = files.get("write") or any(e.get("access")=="write" for e in files.get("entries") or [])
+            detail = {k:params[k] for k in ("permissions","cwd","environmentId","reason") if params.get(k)}
+            granted = bool(profile) and ask("Permisos para este turno",detail,self.editing or not writes)
+            return dict(permissions=profile if granted else {},scope="turn")
+        elif method=="mcpServer/elicitation/request":
+            schema = params.get("requestedSchema") or {}
+            supported = (params.get("mode")=="form" and schema.get("type")=="object"
+                         and not schema.get("properties") and not schema.get("required"))
+            granted = ask("MCP · "+params["serverName"],params["message"],supported)
+            return dict(action="accept" if granted else "decline",content={} if granted else None)
+        elif method=="item/tool/requestUserInput":
+            questions = params["questions"]
+            if len(questions)==1 and not questions[0].get("isSecret"):
+                q = questions[0]
+                options = {o["label"] for o in q.get("options") or []}
+                if options == {"Accept","Decline"}:
+                    decision = "Accept" if ask("Confirmación de herramienta",q) else "Decline"
+                    return {"answers":{q["id"]:{"answers":[decision]}}}
+            ask("Entrada interactiva",None,False)
+            return {"answers":{}}
+        else:
+            raise Blocked("El panel no admite esta solicitud de Codex.")
+        return dict(decision="accept" if granted else "decline")
 
     def read(self):
         while b"\n" not in self.buffer:
@@ -169,7 +223,14 @@ class RPC:
         obj = json.loads(line)
         method, params = obj.get("method"), obj.get("params", {})
         if method and "id" in obj:
-            raise Blocked("Codex solicitó una acción adicional. No se concedió permiso.")
+            reply = dict(id=obj["id"],result=self.approval(method,params))
+            self.p.stdin.write((json.dumps(reply)+"\n").encode())
+            self.p.stdin.flush()
+            return {}  # Provider request IDs can overlap our outgoing request IDs.
+        if method == "item/started" and self.cancel and all(params.get(k)==v for k,v in self.cancel[1].items()):
+            item = params["item"]
+            if item.get("type") in ("commandExecution","fileChange"):
+                self.items[item["id"]] = item
         if method == "turn/completed":
             self.completed[params["threadId"], params["turn"]["id"]] = params["turn"]
         if method == "item/completed" and params["item"]["type"] == "agentMessage":
@@ -460,7 +521,14 @@ def run(store, job, stop, client=None):
             if not tid or tid == job.get("previous"):
                 raise ProtocolError()
             store.update(job, "running", turn=tid)
+            denied = []
             if repo:
+                def ask(tool, details, partial, supported):
+                    allowed = supported and store.permissions.ask(store,job,chat,stop,tool,details,partial)
+                    if not allowed and tool not in denied:
+                        denied.append(tool)
+                    return allowed
+                rpc.ask, rpc.editing = ask, implement
                 # A real investigation or implementation can outlive the startup timeout.
                 rpc.deadline = float("inf")
             finished, text = rpc.wait(chat, tid, stop)
@@ -478,6 +546,10 @@ def run(store, job, stop, client=None):
                 state, note = "blocked", "No se verificó el resultado del turno."
             elif not repo and not read_only_reply(persisted):
                 state, note = "blocked", "No se verificó una respuesta de solo lectura."
+        if denied and terminal(persisted)=="completed":
+            return store.update(job,"blocked",verified=True,receipt=receipt,
+                                denied_tools=denied,partial_answer=report(persisted),
+                                note="Faltaron permisos o respuestas durante el turno. Revisa el resultado parcial.")
         if probe:
             note = "No se confirmó la respuesta sintética."
             if state == "completed":
@@ -505,7 +577,8 @@ def verify(store, job, client=connect):
             if connection and route_identity(rpc.call("account/read",refreshToken=False)) != job["codex_route"]:
                 raise ProtocolError()
             turn = read_turn(rpc, job["chat"], job["turn"], not store.demo, spec)
-        if terminal(turn) == "unknown" or (job["state"] != "unknown" and terminal(turn) != job["state"]):
+        expected = "completed" if job["state"] == "blocked" else job["state"]
+        if terminal(turn) == "unknown" or (expected != "unknown" and terminal(turn) != expected):
             raise ProtocolError()
     except Exception:
         raise Blocked("No se pudo verificar ese ID y turno. Se conserva el registro local.") from None
@@ -514,6 +587,8 @@ def verify(store, job, client=connect):
 
 def inspect(store, job, client=connect):
     turn = verify(store, job, client)
+    if job["state"] == "blocked":
+        return  # A readback cannot clear a refused permission.
     if not job.get("repo") and job["action"] == "plan" and terminal(turn) == "completed" and not read_only_reply(turn):
         raise Blocked("No se confirmó una respuesta de planificación de solo lectura.")
     receipt = history_profile(store,job)[1] if job.get("repo") else None

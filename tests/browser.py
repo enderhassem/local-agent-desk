@@ -178,6 +178,37 @@ catch { document.getElementById('result').textContent='Aislado'; }
             expect(page.locator("dialog .comment-form a")).to_have_attribute("href","https://github.com/demo/repo/pull/3#issuecomment-1")
             self.assertEqual(sent,["Reviewed"])
 
+    def test_permission_review_partial_history_and_open_on_mobile(self):
+        from unittest.mock import patch
+        import codex_local
+        from test_implementation import setup
+        from test_permissions import AskingProvider
+        setup(self.root)
+        rpc = AskingProvider()
+        rpc.diagnosis = json.dumps(dict(diagnosis="Partial **evidence**",summary=dict(status="Unconfirmed")))
+        def profile(center):
+            center.store.checked.add("codex")
+            center.store.codex_route = codex_local.route_identity(rpc.call("account/read"))
+        with patch("server.Center.refresh_codex",profile), patch("codex_local.connect",rpc.client), panel(self.root) as page:
+            page.set_viewport_size({"width":390,"height":844})
+            page.locator("[data-case]").first.click()
+            page.locator('[data-action="investigate"]').click()
+            page.locator("#permissions [data-permission]").click(timeout=10000)
+            expect(page.locator(".permission-review")).to_contain_text("printf example")
+            self.assertTrue(page.locator("dialog").evaluate("d=>d.scrollWidth<=d.clientWidth"))
+            page.locator("dialog [data-deny]").click()
+            page.locator("#detail .partial-answer > summary").click(timeout=10000)
+            expect(page.locator("[data-evidence-only]")).to_have_count(0)
+            expect(page.locator("#detail .partial-answer strong")).to_have_text("evidence",timeout=10000)
+            expect(page.locator("[data-authorize]")).to_have_count(0)
+            page.locator(".thread-id").click()
+            expect(page.locator("dialog .partial-answer")).to_contain_text("Unconfirmed")
+            with patch("server.subprocess.run") as launch:
+                with page.expect_response("**/api/desktop") as opened:
+                    page.locator("dialog [data-desktop]").click()
+                self.assertEqual(opened.value.status,202)
+                self.assertEqual(launch.call_args.args[0][-1],"codex://threads/"+CHAT)
+
     def test_personal_skill_preview_and_stage_check_on_mobile(self):
         from unittest.mock import patch
         from test_implementation import setup, profile, respond
