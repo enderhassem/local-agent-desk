@@ -72,9 +72,14 @@ class ClaudeWork(TestCase):
         return "\n".join(json.dumps(dict(e,session_id=chat)) for e in stream).encode(), b""
 
     def test_project_turns_resume_one_session_and_only_approval_enables_edits(self):
+        self.store.edit_skill("plan", 0, "Verify the input with the local tools")
         plan = claude_local.run(self.store,self.job,Event())
         self.assertIsNotNone(plan,self.store.board()["cases"][0]["attempts"])
         claude_local.run(self.store,plan,Event())
+        proc = self.start.return_value.__enter__.return_value
+        prompt = proc.communicate.call_args.args[0].decode()
+        self.assertIn("Verify the input with the local tools", prompt)
+        self.assertIn("Resultado de prueba.", prompt)
         card = self.store.board()["cases"][0]
         self.assertEqual(card["workflow"]["state"],"decision")
         # Plans from the old launcher live under the per-chat working directory.

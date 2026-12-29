@@ -98,7 +98,7 @@ class Workspace:
         if (result.get("model") != spec["model"] or result.get("stop_reason") != "end_turn"
                 or any(i["type"] not in ("text","thinking","redacted_thinking") for i in result["content"])):
             raise Blocked("Anthropic no confirmó el modelo o el resultado.")
-        return "\n".join(i["text"] for i in result["content"] if i["type"] == "text")[:4000]
+        return "\n".join(i["text"] for i in result["content"] if i["type"] == "text")
 
 
 def ensure_local_cli(project=False):

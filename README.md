@@ -40,6 +40,15 @@ The first investigation creates a shallow Git checkout under `.control/personal/
 
 The SQLite ledger reserves at most five concurrent or uncertain jobs. Restarting never starts old work. Chat continuation has no panel time limit, but depends on provider retention, matching identity and a verified inactive turn. External monitor chats are observational.
 
+## Stage skills
+
+With a repository configured, open **Skills** to edit and preview the Markdown instructions for each of the eight stages. **Guardar skill** applies to future turns across cases on this Mac. The panel takes a snapshot when it reserves a turn. Private overrides live in SQLite under `.control/`. **Restaurar original** restores the matching [built-in skill](stage_skills). A stale edit returns HTTP 409.
+
+- **Investigando** and **Plan** run consecutively in one chat. Both can consult the local shell and MCP tools subject to the provider's permissions. **Implementación** runs only after explicit authorization of the plan.
+- **Comprobar etapa** runs one report for **Detectado**, **Review**, **Merge**, **Deploy** or **Validado** on eligible cases. It uses the verified chat if one exists. It cannot authorize implementation, merge, deploy or advance the case. A pending plan takes precedence.
+- Each native turn sends the selected skill and that case's snapshot, links, summary, personal notes, imported events, previous reports, plans and decisions to the selected provider. Review sensitive notes before starting. A provider change carries that case history to the new provider. Data from other cases and authentication receipts are excluded.
+- The panel retains complete reports and accepts any nonempty list of plan steps. Provider context windows and output limits still apply. The HTTP request size limit for saving a skill or summary is 8 MiB. The isolated launcher without a repository keeps its restricted inputs and tools.
+
 ## Trust boundary
 
 - The dashboard listens on IPv4 loopback without a password. Any local process that can connect to the port may access it. Use a trusted, single-user machine. Do not expose it on a network or through a tunnel.

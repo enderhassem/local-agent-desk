@@ -1,4 +1,4 @@
-"""Local display notes. They never enter a case snapshot, an action or a model input."""
+"""Case summaries and events are also context for native repository agents."""
 import json
 import time
 from urllib.parse import urlsplit
@@ -15,21 +15,21 @@ FIELDS = {"problem", "status", "blocked", "waiting", "remaining", "result", "par
 LINKS = {"linear":"Linear", "slack":"Slack", "github":"PR", "composer":"DAG", "pagerduty":"PagerDuty"}
 
 
-def text(value, limit):
-    require(display_text(value) and len(value) <= limit)
+def text(value):
+    require(display_text(value))
     return value.strip()
 
 
 def fields(values):
     require(isinstance(values, dict) and values.keys() <= FIELDS)
-    result = {k:text(v, 1200 if k == "problem" else 600) for k,v in values.items() if k != "parameters"}
+    result = {k:text(v) for k,v in values.items() if k != "parameters"}
     if "parameters" in values:
         params = values["parameters"]
-        require(isinstance(params, list) and 1 <= len(params) <= 10)
+        require(isinstance(params, list) and params)
         result["parameters"] = []
         for p in params:
             require(isinstance(p, dict) and set(p) == {"name","value"})
-            result["parameters"].append(dict(name=text(p["name"], 80), value=text(p["value"], 240)))
+            result["parameters"].append(dict(name=text(p["name"]), value=text(p["value"])))
     return result
 
 
@@ -40,7 +40,7 @@ def investigation(note):
         require(isinstance(reply, dict) and set(reply) == {"diagnosis", "summary"})
         brief = fields(reply["summary"])
         require("problem" in brief and "status" in brief and "result" not in brief)
-        return text(reply["diagnosis"], 1600), brief
+        return text(reply["diagnosis"]), brief
     except (ValueError, TypeError, RecursionError):
         return note, {}
 
@@ -65,7 +65,7 @@ def edit(db, pid, version, doc, values, note):
         return
     doc["manual"] = overrides
     if note:
-        doc["events"].append(dict(at=utc(time.time()), source="local", text=text(note, 600)))
+        doc["events"].append(dict(at=utc(time.time()), source="local", text=text(note)))
     write(db, pid, version, doc)
 
 
@@ -116,7 +116,7 @@ def publish(db, item, coverage):
                 require(path == "/incidents/" + parts[1])
             elif origin == "slack":
                 require(parsed.netloc == parts[1] and path.split("/")[2] == parts[3])
-        message = text(event["text"], 600)
+        message = text(event["text"])
         key = (origin, at, url)
         if key not in seen:
             seen.add(key)
@@ -138,12 +138,16 @@ def view(db, card, observed):
     for attempt in reversed(card["attempts"]):
         state = attempt["state"]
         plan = attempt["action"] == "plan"
-        if not plan and attempt["action"] != "implement" and state == "completed" and attempt["verified"] and attempt["turn"]:
+        check = attempt["action"].startswith("check_")
+        if (not plan and not check and attempt["action"] != "implement" and state == "completed"
+                and attempt["verified"] and attempt["turn"]):
             attempt["note"], brief = investigation(attempt["note"])
             if brief and flow and flow["investigation"] == attempt["id"] and flow["state"] != "stale":
                 values = brief
                 author = attempt["assignment"]["provider"]
         label = {"plan":"El plan", "implement":"El turno de implementación"}.get(attempt["action"], "La investigación")
+        if check:
+            label = "La comprobación de etapa"
         outcome = {"blocked":"quedó pendiente por un bloqueo", "failed":"terminó con un error",
                    "cancelled":"se canceló", "unknown":"quedó sin confirmar"}.get(state)
         if state == "completed" and attempt["verified"]:

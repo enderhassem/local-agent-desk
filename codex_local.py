@@ -29,13 +29,13 @@ RULES = ("Analiza exclusivamente la observación recibida. Sin herramientas, arc
          "Distingue hechos, hipótesis y evidencia pendiente. Analiza la señal a la hora indicada. "
          "No des por hecho que el fallo sigue activo ni declares recuperación.")
 BRIEF = (
-    "Devuelve solo JSON de menos de 3500 caracteres sin envolverlo en un bloque. "
+    "Devuelve solo JSON sin envolverlo en un bloque. "
     "Puedes usar Markdown dentro de los textos, con bloques de código etiquetados y Mermaid cuando ayude. "
     'Formato: {"diagnosis":"diagnóstico y comprobaciones","summary":{"problem":"qué pasó o qué cambia el PR",'
     '"status":"situación al corte","blocked":"motivo del bloqueo","waiting":"qué esperamos",'
     '"remaining":"qué falta","parameters":[{"name":"opción","value":"valor o efecto"}]}}. '
     "Escribe el resumen a alto nivel en lenguaje sencillo. Separa las opciones y parámetros técnicos "
-    "en parameters. Incluye siempre diagnosis, problem y status. Usa una o dos frases por campo. "
+    "en parameters. Incluye siempre diagnosis, problem y status. "
     "Omite los demás campos sin evidencia. "
     "No inventes causas, contenido del PR, parámetros ni comentarios. Indica si faltan datos."
 )

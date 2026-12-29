@@ -114,12 +114,12 @@ class WorkTest(TestCase):
         with local_server(self.root,False,interactive=True) as http:
             card = request(http)[1]["cases"][0]
             body = dict(id=card["id"],revision=card["revision"],version=0,
-                        fields=dict(problem="Un lote\npendiente",status="Revisar"),note="Decisión local")
+                        fields=dict(problem="Un lote\npendiente",status="Revisar "*200+"fin"),note="Decisión local")
             def save(data):
                 return request(http,data,"/api/summary")[0]
             for extra in (dict(prompt="run"),dict(fields={"action":"investigate"}),
                           dict(fields={"parameters":[{"name":"size","value":True}]}),
-                          dict(fields={"status":"x"*601}),dict(note="bad\0note")):
+                          dict(fields={"status":123}),dict(note="bad\0note")):
                 self.assertEqual(save(dict(body,**extra)),400)
             with ThreadPoolExecutor(2) as pool:
                 self.assertCountEqual(pool.map(save,[body,body]),[202,409])

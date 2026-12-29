@@ -170,6 +170,8 @@ class FakeProvider:
 class RepositoryProvider(FakeProvider):
     """Replace the signed-in app-server, never the launcher or the ledger."""
     route = "authorized"
+    diagnosis = "Diagnosis"
+    plan = planning.DEMO_PLAN
     previous = None
     cwd = None
 
@@ -191,7 +193,7 @@ class RepositoryProvider(FakeProvider):
         if method == "turn/start":
             self.inputs.append(params)
             mode = params["sandboxPolicy"]["type"]
-            self.answer = ("Diagnosis",planning.DEMO_PLAN,"Changed sample.py")[len(self.inputs)-1]
+            self.answer = (self.diagnosis,self.plan,"Changed sample.py")[len(self.inputs)-1]
             activity = "fileChange" if mode == "workspaceWrite" else "mcpToolCall"
             self.previous = dict(id=str(len(self.inputs)), status="completed",
                                  items=[dict(type=activity),dict(type="agentMessage",text=self.answer)])
@@ -218,6 +220,15 @@ class RepositoryTest(TestCase):
         return codex.run(self.store, job, threading.Event(), self.rpc.client)
 
     def test_task_uses_tools_then_writes_only_in_the_authorized_turn_on_the_same_thread(self):
+        for stage in ("investigating","plan","implementation"):
+            self.store.edit_skill(stage, 0, "Guide-" + stage)
+        self.store.edit_summary(self.pid, 1, 0, dict(waiting="Local detail"), "Previous decision")
+        self.store.observe(sample(2, age=3600, evidence="Unrelated case"))
+        diagnosis = "Trace " * 900 + "end diagnosis"
+        self.rpc.diagnosis = json.dumps(dict(diagnosis=diagnosis, summary=dict(
+            problem="Issue " * 500, status="Pending")))
+        proposal = dict(json.loads(planning.DEMO_PLAN), pasos=[f"Step {i} " + "x"*600 for i in range(11)])
+        self.rpc.plan = json.dumps(proposal)
         plan = self.launch()
         self.assertEqual(self.rpc.repo,plan["repo"])
         self.assertIn(sample()["scope"]["dag"], self.rpc.inputs[0]["input"][0]["text"])
@@ -229,7 +240,17 @@ class RepositoryTest(TestCase):
         self.assertFalse(self.rpc.legacy)
         self.assertEqual([(p["threadId"],p["sandboxPolicy"]["type"]) for p in self.rpc.inputs],
                          [(CHAT,"readOnly"),(CHAT,"readOnly"),(CHAT,"workspaceWrite")])
-        self.assertIn(json.loads(planning.DEMO_PLAN)["objetivo"],self.rpc.inputs[-1]["input"][0]["text"])
+        prompts = [p["input"][0]["text"] for p in self.rpc.inputs]
+        for prompt, stage in zip(prompts, ("investigating","plan","implementation")):
+            self.assertIn("Guide-" + stage, prompt)
+            self.assertIn("Previous decision", prompt)
+            self.assertIn("Local detail", prompt)
+            self.assertIn(sample()["evidence"], prompt)
+            self.assertNotIn("Unrelated case", prompt)
+        self.assertIn(diagnosis, prompts[1])
+        self.assertEqual(card["attempts"][1]["note"], diagnosis)
+        self.assertEqual(card["workflow"]["plan"], proposal)
+        self.assertIn(proposal["pasos"][-1], prompts[2])
         self.assertEqual(self.store.board()["cases"][0]["attempts"][0]["note"],"Changed sample.py")
 
     def test_older_profile_can_resume_a_verified_interrupted_thread(self):

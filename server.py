@@ -222,7 +222,9 @@ class Center:
 
     def action(self, body):
         fields = {"action","id","revision","chat","confirmed"}
-        require(isinstance(body, dict) and fields <= body.keys() <= fields | {"steps","workflow","assignment"})
+        require(isinstance(body, dict) and fields <= body.keys() <= fields | {"steps","workflow","assignment","check"})
+        if "check" in body:
+            require(isinstance(body["check"], str))
         if "workflow" in body:
             require(body["workflow"] == planning.WORKFLOW and body["action"] in planning.LAUNCHES)
         if "assignment" in body:
@@ -243,7 +245,8 @@ class Center:
             require(body["confirmed"], "Se requiere confirmación explícita.")
         with self.lock:
             job = self.store.request(pid, revision, action, chat, enforce=True, steps=steps,
-                                     workflow=body.get("workflow"), assignment=body.get("assignment"))
+                                     workflow=body.get("workflow"), assignment=body.get("assignment"),
+                                     check=body.get("check"))
             if action in ("take","prepare_claim"):
                 return {"taken":True}
             if action == "cancel":
@@ -307,6 +310,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ASSETS:
             name, mime = ASSETS[self.path]
             return self.respond(200, (WEB / name).read_bytes(), mime)
+        if self.path == "/api/skills" and self.server.center.store.repo:
+            return self.respond(200, self.server.center.store.skills())
         if self.path == "/api/board":
             return self.respond(200, self.server.center.board())
         self.respond(404, {"error": "Ruta desconocida"})
@@ -315,15 +320,20 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized(post=True):
             return self.respond(403, {"error": "Acceso denegado."})
         if self.path not in ("/api/action","/api/assignment","/api/request","/api/decision",
-                             "/api/trial","/api/report-dag","/api/summary","/api/comment","/api/following"):
+                             "/api/trial","/api/report-dag","/api/summary","/api/comment",
+                             "/api/following","/api/skills"):
             return self.respond(404, {"error": "Ruta desconocida"})
         try:
             require(self.headers.get_all("Content-Type") == ["application/json"])
             require(not self.headers.get("Transfer-Encoding") and len(self.headers.get_all("Content-Length", [])) == 1)
             length = int(self.headers["Content-Length"])
-            require(0 < length <= {"/api/report-dag":1024, "/api/summary":49152,"/api/comment":32768}.get(self.path, 512))
+            require(0 < length <= {"/api/report-dag":1024, "/api/comment":32768,
+                                   "/api/summary":8*1024*1024, "/api/skills":8*1024*1024}.get(self.path, 512))
             body = json.loads(self.rfile.read(length))
-            if self.path == "/api/comment":
+            if self.path == "/api/skills":
+                require(isinstance(body, dict) and set(body) == {"stage","version","body"})
+                result = self.server.center.store.edit_skill(**body)
+            elif self.path == "/api/comment":
                 require(self.server.center.store.interactive)
                 result = comments.submit(self.server.center.store,body)
             elif self.path == "/api/following":

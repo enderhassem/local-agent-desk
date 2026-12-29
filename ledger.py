@@ -7,13 +7,14 @@ import json
 import planning
 import sqlite3
 import subprocess
+import stage_skills
 import summaries
 import time
 import workspace
 from zoneinfo import ZoneInfo
 
 from providers import DEFAULT, SUPPORTED, validate_choice
-from snapshots import Invalid, origin_key, problem_id, require, timestamp, utc, validate, valid_uuid
+from snapshots import STAGES, Invalid, display_text, origin_key, problem_id, require, timestamp, utc, validate, valid_uuid
 
 CAPACITY = 5
 UNCERTAIN = ("starting", "running", "unknown")
@@ -93,7 +94,7 @@ class Ledger:
                         attempt INTEGER PRIMARY KEY REFERENCES attempts(id),
                         planning INTEGER NOT NULL REFERENCES attempts(id), base TEXT, changed INTEGER
                     );
-                    """ + claims.SCHEMA + planning.SCHEMA + summaries.SCHEMA + """
+                    """ + claims.SCHEMA + planning.SCHEMA + summaries.SCHEMA + stage_skills.SCHEMA + """
                     COMMIT;
                 """)
 
@@ -342,6 +343,10 @@ class Ledger:
         return not (self.interactive or self.demo) and time.time() - observed > FRESH
 
     def _flow(self, db, row, last, support):
+        if last and last["action"].startswith("check_"):
+            # A report does not supersede the last workflow or advance its stage.
+            last = db.execute("""SELECT * FROM attempts WHERE problem=? AND action NOT GLOB 'check_*'
+                               ORDER BY id DESC LIMIT 1""", (row["id"],)).fetchone()
         if not last:
             return None
         if self.read_only and not db.execute("SELECT 1 FROM sqlite_master WHERE name='workflows'").fetchone():
@@ -389,6 +394,65 @@ class Ledger:
                     state=state, plan=plan, authorized=link["authorized"],
                     implementation=last["id"] if execution else None)
 
+    def skills(self):
+        require(self.interactive and self.repo)
+        with self.db() as db:
+            return [stage_skills.read(db, stage) for stage in STAGES]
+
+    def edit_skill(self, stage, version, body):
+        require(self.interactive and self.repo and stage in STAGES)
+        require(type(version) is int and version >= 0)
+        require(body is None or display_text(body))
+        with self.db(True) as db:
+            if stage_skills.read(db, stage)["version"] != version:
+                raise Conflict("La skill cambió en otra ventana. Conserva tu texto y vuelve a abrir el editor.")
+            db.execute("INSERT OR REPLACE INTO stage_skills VALUES (?,?,?)", (stage,version+1,body))
+            return stage_skills.read(db, stage)
+
+    def _job(self, db, row, **job):
+        """Freeze the skill and this case's evidence in the turn reservation transaction."""
+        if not job.get("repo"):
+            return job
+        pid = row["id"]
+        stage = job.get("check") or {"plan":"plan", "implement":"implementation"}.get(
+            job["action"], "investigating")
+        job["skill"] = stage_skills.read(db, stage)
+        support = self._support(db, pid)
+        dates = self.origin_dates(db)
+        origin = dates.get(origin_key(row["scope_key"]))
+        if not origin and support and support["thread"]:
+            origin = dates.get("thread/" + support["thread"])
+        case = dict(job["data"], key=row["scope_key"], origin_at=origin, first_seen=utc(row["first_seen"]),
+                    support=support, claims=claims.steps(db, pid, job["data"], support),
+                    summary=summaries.read(db, pid)[1])
+        case.pop("chat", None)
+        case["requested_stage"] = stage
+        case["historical"] = case.get("historical", False) or time.time() - row["observed"] > FRESH
+        status = db.execute("SELECT name,observed FROM linear_statuses WHERE scope_key=?",
+                            (row["scope_key"],)).fetchone()
+        if status and (status["observed"] >= row["observed"] or "linear_status" not in case):
+            case.update(linear_status=status["name"], linear_status_at=utc(status["observed"]))
+        request = db.execute("SELECT kind,requested,scope FROM requests WHERE problem=?", (pid,)).fetchone()
+        case["manual_request"] = dict(request) if request else None
+        case["workflows"] = [dict(w) for w in db.execute("""SELECT w.* FROM workflows w
+            JOIN attempts a ON a.id=w.investigation WHERE a.problem=? ORDER BY a.id""", (pid,))]
+        # Include prior reports in full, including generated summaries and earlier plan versions.
+        # Do not forward provider receipts, chat IDs, or other cases.
+        case["attempts"] = []
+        for attempt in db.execute("""SELECT a.id,action,state,started,updated,verified,note,r.spec,
+                i.planning,i.base,i.changed FROM attempts a LEFT JOIN runs r ON r.attempt=a.id
+                LEFT JOIN implementations i ON i.attempt=a.id WHERE problem=? AND a.id<? ORDER BY a.id""",
+                (pid,job["id"])):
+            report = dict(attempt)
+            if report["spec"]:
+                report["spec"] = json.loads(report["spec"])
+            if report["id"] == job.get("approved_attempt"):
+                # The approved plan already has its own section in the implementation prompt.
+                report.pop("note")
+            case["attempts"].append(report)
+        job["context"] = case
+        return job
+
     def _checkout(self, pid):
         if self.repo and self.interactive:
             return str(workspace.path(self.root, pid))
@@ -417,9 +481,9 @@ class Ledger:
             db.execute("INSERT INTO implementations(attempt,planning) VALUES (?,?)",(aid,attempt))
             db.execute("UPDATE workflows SET authorized=? WHERE planning=?", (now,attempt))
             db.execute("UPDATE cases SET revision=revision+1 WHERE id=?", (pid,))
-            return dict(id=aid, problem=pid, action="implement", chat=chat, assignment=spec,
+            return self._job(db, row, id=aid, problem=pid, action="implement", chat=chat, assignment=spec,
                         previous=plan["turn"], data=data, observed=row["observed"], repo=self._checkout(pid),
-                        plan=flow["plan"], codex_route=self.codex_route, workflow=None)
+                        plan=flow["plan"], approved_attempt=attempt, codex_route=self.codex_route, workflow=None)
 
     def record_base(self, job, base):
         with self.db(True) as db:
@@ -484,6 +548,8 @@ class Ledger:
         if row["monitor_id"]:
             return actions, "El monitor ya vinculó un chat. Solo se muestra su última observación."
         if last and last["state"] in UNCERTAIN:
+            if last["action"].startswith("check_") and last["state"] == "running":
+                return actions + ["cancel"], "Comprobando la etapa"
             if last["state"] == "running" or (last["state"] == "starting" and flow and last["chat"]):
                 return actions + ["cancel"], {"plan":"Preparando el plan","implement":"Implementación en curso"}.get(last["action"],"Investigación en curso")
             if last["state"] == "unknown":
@@ -656,9 +722,12 @@ class Ledger:
                 raise Conflict("El resumen cambió. Vuelve a abrirlo para revisar la última versión.")
             summaries.edit(db, pid, version, doc, fields, note)
 
-    def request(self, pid, revision, action, chat, enforce=False, steps=(), workflow=None, assignment=None):
+    def request(self, pid, revision, action, chat, enforce=False, steps=(), workflow=None, assignment=None, check=None):
         """Check the revision, local ownership, provider and capacity in the same transaction."""
         require(workflow is None or (workflow == planning.WORKFLOW and action in planning.LAUNCHES))
+        if check is not None:
+            require(self.repo and self.interactive and check in stage_skills.CHECKS
+                    and action in ("investigate","resume"))
         if assignment is not None:
             require(workflow == planning.WORKFLOW)
             validate_choice(assignment, self.catalog)
@@ -674,12 +743,14 @@ class Ledger:
                 data["topic"] = support["topic"]
             flow = self._flow(db, row, last, support)
             allowed, reason = self._actions(db,row,data,last,self.used(db),spec,support,enforce,flow)
+            if check and flow and flow["state"] in ("decision","authorized"):
+                raise Conflict("Hay un plan pendiente de decisión en este chat.")
             if action not in allowed or chat != (row["monitor_id"] or self._chat_id(last)):
                 raise Conflict(reason or "Acción o chat no disponible")
             if assignment is not None:
                 self._save_choice(db, pid, spec)
             if action in ("inspect", "cancel"):
-                if action == "cancel" and flow:
+                if action == "cancel" and flow and not last["action"].startswith("check_"):
                     db.execute("UPDATE workflows SET stopped=1 WHERE investigation=?", (flow["investigation"],))
                     db.execute("UPDATE cases SET revision=revision+1 WHERE id=?", (pid,))
                 if self.repo:
@@ -704,11 +775,14 @@ class Ledger:
                 chat = None
                 if self.repo:
                     last.update(repo=self._checkout(pid), codex_route=self.codex_route)
-            aid = self._reserve(db, pid, action, now, chat, spec)
+            if check:
+                workflow = None  # One consultation, never a new investigation/plan pair.
+            aid = self._reserve(db, pid, "check_" + check if check else action, now, chat, spec)
             if workflow:
                 db.execute("INSERT INTO workflows(investigation,observed,scope) VALUES (?,?,?)",
                            (aid, row["observed"], row["scope_key"]))
-            return dict(id=aid, problem=pid, action=action, chat=chat, assignment=spec, workflow=workflow,
+            return self._job(db, row, id=aid, problem=pid, action=action, chat=chat, assignment=spec,
+                        workflow=workflow, check=check,
                         codex_route=self.codex_route if spec["provider"] == "codex" else None,
                         predecessor=last if action=="restart" else None,
                         previous=last["turn"] if last else None, data=data, observed=row["observed"],
@@ -738,7 +812,7 @@ class Ledger:
             require(last and last["id"] == job["id"], "Intento anterior")
             require(last["state"] in UNCERTAIN or job.get("state") == last["state"])
             if last["action"] == "plan" and last["verified"] and last["state"] == "completed":
-                if note[:4000] != last["note"]:
+                if note != last["note"]:
                     raise Conflict("El contenido verificado del plan cambió.")
                 return
             if chat:
@@ -748,6 +822,10 @@ class Ledger:
                 require(not db.execute("SELECT 1 FROM attempts WHERE chat=? AND problem<>?",
                                        (chat, job["problem"])).fetchone())
                 require(not db.execute("SELECT 1 FROM cases WHERE monitor_id=?", (chat,)).fetchone())
+            if (job.get("check") and job["action"] == "investigate" and state == "blocked"
+                    and job["assignment"]["provider"] == "claude" and not (turn or last["turn"])):
+                # A proposed UUID without a first turn is not resumable.
+                db.execute("UPDATE attempts SET chat=NULL WHERE id=?", (job["id"],))
             if verified:
                 if last["action"] == "implement":
                     db.execute("UPDATE implementations SET changed=coalesce(changed,?) WHERE attempt=?",
@@ -763,13 +841,13 @@ class Ledger:
                 follow = flow is not None and flow["state"] == "running"
             db.execute("""UPDATE attempts SET state=?, chat=coalesce(?,chat), turn=coalesce(?,turn),
                         updated=?,note=?,verified=? WHERE id=?""",
-                       (state, chat, turn, now, note[:4000], now if verified else None, job["id"]))
+                       (state, chat, turn, now, note, now if verified else None, job["id"]))
             db.execute("UPDATE cases SET revision=revision+1 WHERE id=?", (job["problem"],))
             # Hand over the same slot atomically. A readback after a restart cannot start work.
             if follow:
                 aid = self._reserve(db, job["problem"], "plan", now, last["chat"], job["assignment"])
                 db.execute("UPDATE workflows SET planning=? WHERE investigation=?", (aid, job["id"]))
-                return dict(id=aid, problem=job["problem"], action="plan", chat=last["chat"],
+                return self._job(db, row, id=aid, problem=job["problem"], action="plan", chat=last["chat"],
                             assignment=job["assignment"], previous=previous, workflow=planning.WORKFLOW,
                             observed=job["observed"], codex_route=job.get("codex_route"),
                             data=job.get("data"), repo=job.get("repo"))
@@ -779,7 +857,7 @@ class Ledger:
             row = db.execute("SELECT * FROM cases WHERE id=?", (job["problem"],)).fetchone()
             latest = self.latest(db, job["problem"])
             support = self._support(db,job["problem"])
-            flow = self._flow(db, row, latest, support)
+            flow = None if job.get("check") else self._flow(db, row, latest, support)
             return (not (flow and flow["state"] in ("stopped","stale"))
                     and not (support and (support["closed"] or support["owner"]=="other" or support["notice"]))
                     and latest["id"] == job["id"] and latest["state"] in ("starting","running")

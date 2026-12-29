@@ -437,3 +437,10 @@ dialog .actions .secondary { margin-top:0 }
 .comment-form textarea { display:block; width:100%; margin:8px 0; padding:10px; border:1px solid var(--line); border-radius:10px; resize:vertical; font:inherit }
 .comment-form { margin:18px 0 0 }
 .comment-form [role=status] { color:var(--muted); overflow-wrap:anywhere }
+
+dialog:has(.skill-editor) { width: min(700px, 94vw) }
+.skill-editor .spread { flex-wrap: wrap; gap: 8px }
+.skill-editor select { margin-left: 8px; padding: 9px; background: #f8faff; border: 1px solid #c9d4e7; border-radius: 7px; color: var(--ink) }
+.skill-editor textarea { font-family: ui-monospace, monospace }
+.skill-editor textarea[hidden] { display: none }
+.skill-editor [role=status] { font-size: 13px; color: var(--muted) }

@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import planning
 from server import Center
+from snapshots import STAGES
 from test_center import CHAT, command, local_server, request, sample
 from test_work import wait_for_agent, work_request
 from ledger import Ledger
@@ -107,6 +108,44 @@ class Implementation(TestCase):
             resumed=request(http)[1]["cases"][0]
             self.assertEqual(resumed["chat"]["id"],CHAT)
             self.assertEqual(resumed["workflow"]["state"],"decision")
+
+    def test_skill_edits_survive_restart_conflict_and_restore_defaults(self):
+        path = "/api/skills"
+        body = dict(stage="review", version=0, body="**Review** " * 5000)
+        with self.start() as http:
+            originals = {s["stage"]:s["body"] for s in request(http,path=path)[1]}
+            self.assertEqual(set(originals),set(STAGES))
+            for bad in [dict(body,stage="../review"),dict(body,body=" "),dict(body,version=True)]:
+                self.assertEqual(request(http,bad,path)[0],400)
+            self.assertEqual(request(http,body,path)[0],202)
+        with self.start() as http:
+            self.assertEqual(request(http,body,path)[0],409)
+            latest = {s["stage"]:s["body"] for s in request(http,path=path)[1]}
+            self.assertEqual(latest,dict(originals,review=body["body"]))
+            restored = request(http,dict(body,version=1,body=None),path)[1]
+            self.assertEqual((restored["body"],restored["version"]),(originals["review"],2))
+            self.assertEqual(self.run_mock.call_count,0)
+
+    def test_one_stage_report_keeps_the_original_workflow_and_cannot_bypass_approval(self):
+        with self.start() as http:
+            decision = self.authorize(http)
+            def check(stage):
+                card = request(http)[1]["cases"][0]
+                return request(http,dict(work_request(card), action="resume",check=stage))[0]
+            self.assertEqual(check("review"),409)
+            self.assertEqual(check("implementation"),400)
+            self.assertEqual(request(http,decision,"/api/decision")[0],202)
+            wait_for_agent(http)
+            before = request(http)[1]["cases"][0]
+            http.center.store.edit_skill("review", 0, "Inspect fixture coverage")
+            self.assertEqual(check("review"),202)
+            wait_for_agent(http)
+            after = request(http)[1]["cases"][0]
+            self.assertEqual(after["workflow"],before["workflow"])
+            self.assertEqual(len(after["attempts"]),4)
+            self.assertIn("Inspect fixture coverage",planning.local_prompt(self.run_mock.call_args.args[1]))
+            last = after["attempts"][0]
+            self.assertEqual((last["chat"],last["action"],last["state"]),(CHAT,"check_review","completed"))
 
     def test_no_review_without_git_changes(self):
         with self.start() as http:
