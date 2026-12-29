@@ -6,6 +6,7 @@ import approvals
 import claims
 import json
 import planning
+import reviews
 import sqlite3
 import subprocess
 import stage_skills
@@ -99,7 +100,7 @@ class Ledger:
                         attempt INTEGER PRIMARY KEY REFERENCES attempts(id),
                         planning INTEGER NOT NULL REFERENCES attempts(id), base TEXT, changed INTEGER
                     );
-                    """ + claims.SCHEMA + planning.SCHEMA + summaries.SCHEMA + stage_skills.SCHEMA + """
+                    """ + claims.SCHEMA + reviews.SCHEMA + planning.SCHEMA + summaries.SCHEMA + stage_skills.SCHEMA + """
                     COMMIT;
                 """)
 
@@ -224,7 +225,7 @@ class Ledger:
                             "Ya existe una investigación local")
                 require(not row or row["monitor_id"] in (None, chat["id"]), "Cambio de chat no autorizado")
                 require(not db.execute("SELECT 1 FROM cases WHERE monitor_id=? AND id<>?", (chat["id"], pid)).fetchone())
-                require(not db.execute("SELECT 1 FROM attempts WHERE chat=? AND problem<>?", (chat["id"], pid)).fetchone())
+                require(not db.execute("SELECT 1 FROM attempts WHERE chat=? AND (problem<>? OR action='pr_review')", (chat["id"], pid)).fetchone())
                 if "assignment" in chat:
                     db.execute("CREATE TABLE IF NOT EXISTS monitor_specs(chat TEXT PRIMARY KEY,spec TEXT NOT NULL)")
                     spec = json.dumps(chat["assignment"], sort_keys=True)
@@ -256,7 +257,7 @@ class Ledger:
 
     @staticmethod
     def latest(db, pid):
-        return db.execute("SELECT * FROM attempts WHERE problem=? ORDER BY id DESC LIMIT 1", (pid,)).fetchone()
+        return db.execute("SELECT * FROM attempts WHERE problem=? AND action!='pr_review' ORDER BY id DESC LIMIT 1", (pid,)).fetchone()
 
     @staticmethod
     def used(db):
@@ -380,7 +381,7 @@ class Ledger:
     def _flow(self, db, row, last, support):
         if last and last["action"].startswith("check_"):
             # A report does not supersede the last workflow or advance its stage.
-            last = db.execute("""SELECT * FROM attempts WHERE problem=? AND action NOT GLOB 'check_*'
+            last = db.execute("""SELECT * FROM attempts WHERE problem=? AND action NOT GLOB 'check_*' AND action!='pr_review'
                                ORDER BY id DESC LIMIT 1""", (row["id"],)).fetchone()
         if not last:
             return None
@@ -476,7 +477,7 @@ class Ledger:
         case["attempts"] = []
         for attempt in db.execute("""SELECT a.id,action,state,started,updated,verified,note,r.spec,
                 i.planning,i.base,i.changed FROM attempts a LEFT JOIN runs r ON r.attempt=a.id
-                LEFT JOIN implementations i ON i.attempt=a.id WHERE problem=? AND a.id<? ORDER BY a.id""",
+                LEFT JOIN implementations i ON i.attempt=a.id WHERE problem=? AND a.id<? AND a.action!='pr_review' ORDER BY a.id""",
                 (pid,job["id"])):
             report = dict(attempt, **self._partial(db, attempt))
             if report["spec"]:
@@ -503,7 +504,7 @@ class Ledger:
                 raise Conflict("El plan cambió o ya se inició la implementación.")
             plan = self._attempt(db, db.execute("SELECT * FROM attempts WHERE id=?", (attempt,)).fetchone())
             data = json.loads(row["snapshot"])
-            if (self._locked(row,last) or plan["chat"] != chat or not flow["plan"]
+            if (self._locked(row,last) or reviews.active(db,row["scope_key"]) or plan["chat"] != chat or not flow["plan"]
                     or data["stage"] == "validated" or self.used(db) >= CAPACITY):
                 raise Conflict("Comprueba el chat, la observación y las plazas disponibles.")
             spec = validate_choice(plan["assignment"], self.catalog)
@@ -573,6 +574,8 @@ class Ledger:
             db.execute("UPDATE cases SET revision=revision+1 WHERE id=?", (pid,))
 
     def _actions(self, db, row, data, last, used, spec, support, enforce, flow):
+        if reviews.active(db, row["scope_key"]):
+            return [], "El PR tiene un review en curso o sin confirmar."
         restricted = support and (support["notice"] or support["closed"])
         take = bool(support and not restricted and support["owner"] == "unassigned" and data["stage"] != "validated"
                     and (self.interactive or not data.get("historical")))
@@ -653,7 +656,7 @@ class Ledger:
         # A failed setup did not create a turn. Re-check the last verified ID at the provider.
         if (self.repo and last and last["chat"] and not last["turn"]
                 and last["state"] in ("blocked","failed")):
-            prior = db.execute("""SELECT * FROM attempts WHERE problem=? AND chat=? AND turn IS NOT NULL
+            prior = db.execute("""SELECT * FROM attempts WHERE problem=? AND chat=? AND turn IS NOT NULL AND action!='pr_review'
                                 ORDER BY id DESC LIMIT 1""",(last["problem"],last["chat"])).fetchone()
             return self._attempt(db, prior)
         return last
@@ -681,7 +684,7 @@ class Ledger:
                 if not self.demo and card["scope"]["kind"] == "dag" and card["status"] != "validated":
                     card["historical"] = card.get("historical", False) or time.time() - row["observed"] > FRESH
                 history = [self._attempt(db, a) for a in db.execute(
-                    "SELECT * FROM attempts WHERE problem=? ORDER BY id DESC", (pid,))]
+                    "SELECT * FROM attempts WHERE problem=? AND action!='pr_review' ORDER BY id DESC", (pid,))]
                 last = history[0] if history else None
                 card.pop("chat", None)
                 if row["monitor_id"]:
@@ -736,8 +739,49 @@ class Ledger:
                             reason=reason, attempts=history, first_seen=row["first_seen"])
                 card["summary"] = summaries.view(db, card, row["observed"])
                 cards.append(card)
+            if self.interactive and self.repo:
+                reviews.attach(self, db, cards, used >= CAPACITY)
         return dict(demo=self.demo, used=used, capacity=CAPACITY, cases=cards, check=check, workflow=planning.WORKFLOW,
                     catalog=self.catalog, checked=sorted(self.checked), default=DEFAULT)
+
+    def start_review(self, pid, revision, assignment):
+        """Share capacity and chat uniqueness without borrowing the monitor's thread."""
+        require(self.interactive and self.repo and not self.demo and not self.read_only)
+        spec = validate_choice(assignment, self.catalog)
+        with self.db(True) as db:
+            row = self._case(db, pid, revision)
+            data = json.loads(row["snapshot"])
+            require(data["scope"]["kind"] == "pr")
+            pr = origin_key(row["scope_key"])
+            if reviews.current(db, pr)["id"] != pid:
+                raise Conflict("Hay una versión más reciente del PR.")
+            info = self._support(db, pid)
+            if reviews.unavailable(info):
+                raise Conflict("La solicitud ya no está disponible.")
+            why = reviews.reason(self, db, row, data, self.used(db) >= CAPACITY)
+            if why:
+                raise Conflict(why)
+            if spec["provider"] == "codex" and not self.codex_route:
+                raise Conflict("Falta verificar el perfil de Codex.")
+            if spec["provider"] == "claude" and not self.claude:
+                raise Conflict("Falta Claude Code.")
+            aid = self._reserve(db, pid, "pr_review", time.time(), None, spec)
+            db.execute("INSERT INTO pr_reviews(attempt,pr) VALUES (?,?)", (aid,pr))
+            db.execute("UPDATE cases SET revision=revision+1 WHERE id=?", (pid,))
+            return dict(id=aid, action="pr_review", problem=pid, chat=None, assignment=spec,
+                        data=data, repo=str((self.root/"reviews"/str(aid)).absolute()),
+                        codex_route=self.codex_route if spec["provider"] == "codex" else None)
+
+    def review_target(self, pid, attempt):
+        with self.db() as db:
+            row = self._visible_case(db,pid)
+            require(row["scope_key"].startswith("pr/"))
+            pr = origin_key(row["scope_key"])
+            reports = reviews.history(self,db,pr)
+            if (reviews.current(db,pr)["id"] != pid or not reports or reports[0]["id"] != attempt
+                    or reports[0]["stale"] or not reports[0]["report"]):
+                raise Conflict("Elige un hallazgo del último review verificado.")
+            return {key:reports[0][key] for key in ("head","base")}
 
     def set_following(self, pid, following):
         require(self.interactive and type(following) is bool)
@@ -840,6 +884,10 @@ class Ledger:
         require(state in UNCERTAIN + FINAL)
         require(chat is None or valid_uuid(chat))
         now = time.time()
+        is_review = job["action"] == "pr_review"
+        if is_review and state == "completed":
+            require(verified and receipt)
+            status_note = reviews.recheck(job)
         changed = None
         if job["action"] == "implement" and state == "completed" and verified:
             with self.db() as reader:
@@ -849,7 +897,8 @@ class Ledger:
             except (OSError, subprocess.SubprocessError):
                 changed = None
         with self.db(True) as db:
-            last = self.latest(db, job["problem"])
+            last = (db.execute("SELECT * FROM attempts WHERE id=? AND problem=? AND action='pr_review'",
+                               (job["id"], job["problem"])).fetchone() if is_review else self.latest(db, job["problem"]))
             require(last and last["id"] == job["id"], "Intento anterior")
             require(last["state"] in UNCERTAIN or job.get("state") == last["state"])
             if last["action"] == "plan" and last["verified"] and last["state"] == "completed":
@@ -877,6 +926,14 @@ class Ledger:
             if denied_tools is not None or partial_answer is not None:
                 require(state == "blocked" and verified and previous and job["assignment"]["provider"] in ("claude","codex"))
                 self._save_partial(db, job["id"], denied_tools, partial_answer)
+            if is_review and state == "completed":
+                require(last["chat"] and previous)
+                db.execute("UPDATE pr_reviews SET status_note=? WHERE attempt=?", (status_note,job["id"]))
+                target = job["target"]
+                if (not status_note and target["head"] == job["data"]["scope"]["sha"].lower()
+                        and reviews.parse(note, target["head"], target["base"])):
+                    db.execute("DELETE FROM requests WHERE problem=? AND kind='review' AND requested<=?",
+                               (job["problem"],last["started"]))
             follow = False
             if (job.get("workflow") == planning.WORKFLOW and job["action"] in planning.LAUNCHES
                     and state == "completed" and verified and note.strip() and last["chat"] and previous):
@@ -900,6 +957,10 @@ class Ledger:
     def still_current(self, job):
         with self.db() as db:
             row = db.execute("SELECT * FROM cases WHERE id=?", (job["problem"],)).fetchone()
+            if job["action"] == "pr_review":
+                return bool(row["monitor_state"] not in ("active","unknown") and db.execute(
+                    """SELECT 1 FROM attempts WHERE id=? AND problem=? AND action='pr_review'
+                       AND state IN ('starting','running')""", (job["id"],job["problem"])).fetchone())
             latest = self.latest(db, job["problem"])
             support = self._support(db,job["problem"])
             flow = None if job.get("check") else self._flow(db, row, latest, support)

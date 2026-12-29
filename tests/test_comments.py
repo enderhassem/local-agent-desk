@@ -69,6 +69,41 @@ class CommentTest(TestCase):
             self.assertIn("repos/demo/repo/issues/2/comments", args)
             self.assertEqual(data, {"body":self.draft["text"]})
 
+    def test_review_draft_requires_same_attempt_and_current_open_pr(self):
+        scope = dict(kind="pr", repo="demo/repo", number=2, sha="a"*40)
+        pid = self.store.observe(sample(scope=scope, stage="review", status="working"))
+        self.draft.update(id=pid, review_attempt=7)
+        target = dict(head="b"*40, base="c"*40)  # A newer review than the original snapshot.
+        pr = dict(id=44, html_url=URLS["PR"], state="open",
+                  head={"sha":scope["sha"]}, base={"sha":target["base"]})
+        user = dict(login="tester", id=2)
+        posts = []
+
+        def gh(path, data=None):
+            if data is None:
+                return {"user":user, "repos/demo/repo/pulls/2":pr}[path]
+            posts.append(data)
+            return dict(id=73, user=user, body=data["body"])
+
+        with patch.object(self.store, "review_target", return_value=target) as lookup, \
+                patch("comments.gh", gh):
+            with self.assertRaises(Conflict):
+                comments.submit(self.store, self.draft)
+            lookup.assert_called_once_with(pid, 7)
+            pr["head"]["sha"] = target["head"]
+            body = self.confirm()
+            unbound = body.copy()
+            del unbound["review_attempt"]
+            for modified in (unbound, dict(body, review_attempt=8)):
+                with self.assertRaises(Conflict):
+                    comments.submit(self.store, modified)
+            for change in (dict(base={"sha":"e"*40}), dict(state="closed")):
+                with patch.dict(pr, change), self.assertRaises(Conflict):
+                    comments.submit(self.store, body)
+            self.assertEqual(posts, [])
+            self.assertTrue(comments.submit(self.store, body)["sent"])
+            self.assertEqual(posts, [{"body":self.draft["text"]}])
+
     def test_linear_uncertain_post_is_not_repeated_after_restart(self):
         self.draft["service"] = "Linear"
         issue = "00000000-0000-4000-8000-000000000001"
@@ -134,8 +169,12 @@ class CommentTest(TestCase):
 
     def test_rejects_unlinked_destinations_and_stale_cases_before_service_access(self):
         unlinked = self.store.observe(sample(1,links={}))
+        pr = self.store.observe(sample(scope=dict(kind="pr", repo="demo/repo", number=2, sha="a"*40),
+                                       links=URLS, stage="review", status="working"))
         with patch("comments.connection") as connect:
-            for change in [dict(url=URLS["PR"]), dict(id=unlinked), dict(revision=2), dict(confirmed=True)]:
+            for change in [dict(url=URLS["PR"]), dict(id=unlinked), dict(revision=2), dict(confirmed=True),
+                           dict(review_attempt=7), dict(id=pr, review_attempt=True),
+                           dict(id=pr, review_attempt=7, service="Linear")]:
                 with self.subTest(change=change), self.assertRaises(Invalid):
                     comments.submit(self.store, dict(self.draft, **change))
             self.store.interactive = False

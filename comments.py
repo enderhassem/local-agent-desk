@@ -60,12 +60,17 @@ def gh(path, data=None):
     return json.loads(process.stdout)
 
 
-def github(url):
+def github(url, review=None):
     _, owner, repo, _, number = urlsplit(url).path.split("/")
     base = f"repos/{owner}/{repo}"
     user = gh("user")
     pr = gh(f"{base}/pulls/{number}")
     require(pr["html_url"].lower() == url.lower())
+    if review is not None:
+        if pr["state"] != "open":
+            raise Conflict("El PR ya no está abierto. No se envió el comentario.")
+        if any(pr[key]["sha"] != review[key] for key in ("head", "base")):
+            raise Conflict("El PR o su base cambió. Repite el review antes de publicar.")
 
     def send(text):
         comment = gh(f"{base}/issues/{number}/comments", {"body":text})
@@ -167,9 +172,9 @@ def slack(url, call, tools):
 
 
 @contextmanager
-def connection(service, url):
+def connection(service, url, review=None):
     if service == "GitHub":
-        yield github(url)
+        yield github(url, review)
     else:
         with mcp(service.lower()) as (call, tools):
             yield (slack if service == "Slack" else linear)(url, call, tools)
@@ -178,6 +183,10 @@ def connection(service, url):
 def submit(store, body):
     require(store.interactive and not store.demo and not store.read_only and isinstance(body,dict))
     keys = {"id", "revision", "service", "text"}
+    attempt = body.get("review_attempt")
+    if "review_attempt" in body:
+        require(body.get("service") == "GitHub" and type(attempt) is int and 0 < attempt < 2**63)
+        keys.add("review_attempt")
     preview = set(body) == keys
     require(preview or (set(body) == keys | {"token", "confirmed"} and body["confirmed"] is True
                         and matches("[a-f0-9]{64}", body["token"])))
@@ -188,15 +197,20 @@ def submit(store, body):
         card = json.loads(store._case(db, pid, rev)["snapshot"])
         url = destinations(card).get(service)
         require(url)
+        require(attempt is None or card["scope"]["kind"] == "pr")
+    review = store.review_target(pid, attempt) if attempt is not None else None
 
     # Never hold a transaction across a network call. The claimed row also
     # prevents an automatic repeat after a timeout or a panel restart.
     claimed = False
     try:
-        with connection(service, url) as (account, identity, destination, send):
+        with connection(service, url, review) as (account, identity, destination, send):
             # Revisions, aliases and other cases may point at the same external thread.
             fingerprint = sha256(json.dumps([service, destination, text]).encode()).hexdigest()
-            binding = sha256(json.dumps([pid, rev, url, account, identity]).encode()).hexdigest()
+            context = [pid, rev, url, account, identity]
+            if review is not None:
+                context.extend([attempt, review["head"], review["base"]])
+            binding = sha256(json.dumps(context).encode()).hexdigest()
             with store.db(True) as db:
                 store._case(db, pid, rev)
                 db.execute("""CREATE TABLE IF NOT EXISTS comments(

@@ -55,6 +55,8 @@ def parse_plan(text):
 
 def local_prompt(job):
     """Separate personal instructions, fixed capabilities and untrusted case data."""
+    if job["action"] == "pr_review":
+        return job["prompt"]
     from codex_local import BRIEF
     skill = job["skill"]
     stage = skill["stage"]
