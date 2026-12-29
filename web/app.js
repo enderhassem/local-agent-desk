@@ -7,6 +7,7 @@ const md = typeof Markdown==="undefined" ? {
   code:text=>`<pre>${safe(text)}</pre>`, diagrams:()=>{}
 } : Markdown;
 const icons = {
+  star: '<path d="m12 2 3.05 6.24 6.89 1-4.99 4.86 1.18 6.87L12 17.73l-6.13 3.24 1.18-6.87-4.99-4.86 6.89-1Z"/>',
   calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4m8-4v4M8 15h2m4 0h2"/>',
   radar: '<circle cx="12" cy="12" r="9"/><path d="M12 7a5 5 0 1 0 5 5M12 12l8-8"/><circle cx="12" cy="12" r="1"/>',
   decision: '<path d="M10 3h4l7 7v4l-7 7h-4l-7-7v-4zM12 8v5m0 3v.1"/>',
@@ -34,7 +35,9 @@ const icons = {
 const icon = name => `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${icons[name]}</svg>`;
 document.querySelectorAll("[data-icon]").forEach(el => el.innerHTML = icon(el.dataset.icon));
 icons.support=icons.issue;
-const views = [["Guardia","radar"],["Necesita decisión","decision"],["En progreso","working"],["Terminado","done"],["Nuevas","issue"]];
+const views = [["Guardia","radar"],["Necesita decisión","decision","Decisión"],["En progreso","working","En curso"],
+  ["Terminado","done","Listos"],["Nuevas","issue"],["Seguimiento","star","Seguidos"]];
+const FOLLOWING = 5;
 const kinds = {support:"Soporte",dag:"DAG", lag:"Atraso", pd:"PagerDuty", issue:"Ticket", pr:"Pull request"};
 const sources = {manual:"Registro manual",slack:"Slack",claude:"Claude",codex:"Codex",composer:"Composer", pagerduty:"PagerDuty", github:"GitHub", linear:"Linear", monitor:"Monitor", observer:"Observer", ci:"CI"};
 const stages = {detected:"Detectado", investigating:"Investigando", plan:"Plan", implementation:"Implementación", review:"Review", merge:"Merge", deploy:"Deploy", validated:"Validado"};
@@ -102,6 +105,24 @@ function rowProgress(c, current) {
   if (isNew(c)) status = tag("pending", c.support.notice ? "Aviso privado" : "Sin asignar");
   else if (c.historical || !["working", "validated"].includes(c.status)) status = caseTag(c, current);
   return `<span class="row-stage">${stageLabel(c)} ${badge}</span>${status}`;
+}
+function followButton(c) {
+  if (!data.interactive) return "";
+  const action = c.following ? "Quitar de Seguimiento" : "Añadir a Seguimiento";
+  return `<button class="follow" data-follow="${c.id}" aria-pressed="${c.following}"
+    title="${action}" aria-label="${action} · ${safe(c.title)}">${icon("star")}</button>`;
+}
+function followedCases(cases) {
+  // The ledger returns the newest observations first. Show just one row per PR.
+  const seen = new Set();
+  return cases.filter(c => {
+    if (!c.following || c.support?.superseded) return false;
+    if (c.scope.kind !== "pr") return true;
+    const key = c.key.slice(0, c.key.lastIndexOf("/"));
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 function inView(c, view) {
   if (view === 4) return isNew(c);
@@ -226,8 +247,13 @@ function render() {
     <div class="launch-buttons"><button class="secondary" data-access>Conexiones</button>
     ${data.interactive ? '<button class="primary" data-report>+ Registrar fallo</button>' : ""}</div>`;
   const visible = data.cases.filter(matchesLinear);
-  $("nav").innerHTML = views.map(([name,symbol],i) =>
-    `<button data-view="${i}" ${i === view ? 'aria-current="page"' : ""}>${icon(symbol)}${name}<b>${visible.filter(c => inView(c,i)).length}</b></button>`).join("");
+  const followed = followedCases(data.cases);
+  const cardsFor = i => i === FOLLOWING ? followed : visible.filter(c => inView(c,i));
+  $("nav").innerHTML = views.map(([name,symbol,short],i) => {
+    const count = cardsFor(i).length;
+    return `<button data-view="${i}" aria-label="${name} · ${count}" ${i === view ? 'aria-current="page"' : ""}>
+      ${icon(symbol)}${short ? `<span class="full-label">${name}</span><span class="short-label">${short}</span>` : name}<b>${count}</b></button>`;
+  }).join("");
   const free = Math.max(0, data.capacity - data.used);
   $("#capacity").innerHTML = `<div class="agent-top">${icon("agent")} Agentes <span>${data.used} / ${data.capacity}</span></div>
     <div class="meter">${Array.from({length:data.capacity},(_,i) => i<data.used ? '<i class="used"></i>' : '<i></i>').join("")}</div>
@@ -236,7 +262,7 @@ function render() {
   const linear=$("#linearFilter");
   linear.hidden=!tickets.length;
   linear.innerHTML=`${icon("issue")} Estados de Linear · ${tickets.filter(matchesLinear).length}/${tickets.length} ${icon("down")}`;
-  let cards = visible.filter(c => inView(c,view));
+  let cards = cardsFor(view);
   $("#metrics").hidden = view !== 0;
   $("#metrics").innerHTML = metrics.map(([kind,label,color]) =>
     `<button data-filter="${kind}" aria-pressed="${filter===kind}"><span class="tile ${kind==="dag" && !data.demo ? "blue" : color}">${icon(kind)}</span>
@@ -259,7 +285,7 @@ function render() {
   $("#list").innerHTML = renderGroups(cards, c => {
     const {current, line} = stageProgress(c);
     return `
-    <button class="row" data-case="${c.id}" aria-pressed="${c.id===selected}">
+    <div class="case-row"><button class="row" data-case="${c.id}" aria-pressed="${c.id===selected}">
       <span class="row-top">${priority(c)}<strong>${md.compact(c.title)}</strong>${linearBadge(c)}</span>
       <span class="row-dates">${originLabel(c)}<time title="${utc(c.observed_at)}">Observación · ${relative(c.observed_at)}</time></span>
       <span class="excerpt">${md.compact(flowSummary(c) || c.summary?.fields.problem || c.evidence)}</span>
@@ -273,8 +299,12 @@ function render() {
       </span>
       ${line}
       ${c.assignment ? `<small class="assigned">${icon("agent")}${c.locked || c.workflow?.plan ? "Chat · "+safe(specLabel(c.chat?.assignment)) : "Próximo · "+safe(specLabel(selectedSpec(c)))}</small>` : ""}${icon("right")}
-    </button>`;
-  }, Boolean(term || filter)) || `<div class="empty">${icon("search")}${term || filter ? 'Sin coincidencias. <button class="text" data-clear>Limpiar búsqueda</button>' : tickets.length ? 'Hay tickets ocultos. <button class="text" data-choose-linear>Cambiar estados de Linear</button>' : 'No hay casos en esta vista.'}</div>`;
+    </button>${followButton(c)}</div>`;
+  }, Boolean(term || filter)) || `<div class="empty">${icon(view===FOLLOWING && !term ? "star" : "search")}${
+    term || filter ? 'Sin coincidencias. <button class="text" data-clear>Limpiar búsqueda</button>' :
+    view===FOLLOWING && data.interactive ? 'Marca la estrella de un caso para verlo aquí.' :
+    tickets.length ? 'Hay tickets ocultos. <button class="text" data-choose-linear>Cambiar estados de Linear</button>' :
+    'No hay casos en esta vista.'}</div>`;
   const current = cards.find(c => c.id === selected);
   const host = $("#detail");
   host.hidden = !current;
@@ -590,7 +620,8 @@ function detail(c) {
     `<a href="${safe(url)}" target="_blank" rel="noreferrer noopener">${safe(name)}${icon("open")}</a>`).join("");
   return `<button class="text back" data-back>${icon("left")}Volver a la lista</button>
     <section class="detail-head">
-      <div class="spread"><div class="section-title">${icon(s.kind)} ${kinds[s.kind]} ${s.env ? " · "+safe(s.env.toUpperCase()) : ""}</div>${priority(c)}</div>
+      <div class="spread"><div class="section-title">${icon(s.kind)} ${kinds[s.kind]} ${s.env ? " · "+safe(s.env.toUpperCase()) : ""}</div>
+        <div class="spread">${priority(c)}${followButton(c)}</div></div>
       <h2>${md.compact(c.title)}</h2>
       <div class="line">${caseTag(c, current)}${linearBadge(c)}${sources[c.source]}<i class="sep"></i><time>Observación · ${utc(c.observed_at)}</time></div>
       <div class="detail-origin">${originLabel(c)}${c.origin_at?" · UTC−6":""}</div>
@@ -775,11 +806,26 @@ async function refresh(force=false) {
     $("#loader").hidden = true;
     $("#alert").textContent = "Sin conexión al panel. Si el servidor está detenido, haz doble clic en Abrir.command en el Mac.";
     $("#alert").hidden = false;
-    document.querySelectorAll("[data-action],[data-authorize],[data-report]").forEach(b=>b.disabled=true);
+    document.querySelectorAll("[data-action],[data-authorize],[data-report],[data-follow]").forEach(b=>b.disabled=true);
   } finally {
     loading = false;
     if (pendingRefresh) { pendingRefresh = false; refresh(true); }
     else nextPoll = setTimeout(refresh, data?.cases.some(c => ["starting","running"].includes(c.chat?.state)) ? (data.demo?200:900) : 12000);
+  }
+}
+async function toggleFollow(button) {
+  const id = button.dataset.follow;
+  const following = button.getAttribute("aria-pressed") !== "true";
+  const target = button.closest("#detail") ? "#detail" : "#list";
+  const selector = `[data-follow="${id}"]`;
+  document.querySelectorAll(selector).forEach(b=>b.disabled=true);
+  try {
+    await api("/api/following", {id, following});
+    notify(following ? "Añadido a Seguimiento" : "Quitado de Seguimiento");
+  } catch (error) { notify(error.message); }
+  await refresh(true);
+  if (document.activeElement === document.body) {
+    ($(`${target} ${selector}`) || $("nav [aria-current]"))?.focus({preventScroll:true});
   }
 }
 async function send(c, action, confirmed, steps, assignment) {
@@ -830,6 +876,7 @@ document.addEventListener("click", event => {
   const el = event.target.closest("button, a[data-chat], a[data-history]");
   if (!el || el.disabled) return;
   const d = el.dataset, c = data?.cases.find(item=>item.id===selected);
+  if (d.follow) return toggleFollow(el);
   if (el.id==="linearFilter" || "chooseLinear" in d) return chooseLinear();
   if (el.id==="groupDates") {
     grouped=!grouped;

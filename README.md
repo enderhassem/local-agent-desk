@@ -2,6 +2,8 @@
 
 A personal, loopback-only case dashboard for macOS with a Spanish interface. Track incidents, DAG runs, tickets, pull requests and agent turns. Investigate a case, review a plan, and explicitly authorize changes in a separate Git checkout. The dashboard uses the same local chat for all three turns.
 
+Use the star in the list or case details to add or remove a case from **Seguimiento**. This view includes starred tickets even when their Linear status is filtered out elsewhere. Stars stay in the local ledger across restarts and follow a pull request across new commits.
+
 ## Run locally
 
 Use Python 3.9 or later, Git, and a signed-in Codex CLI or Claude Code installation. The server uses the Python standard library. Frontend dependencies and their licenses are included in [web/vendor](web/vendor/sources.json).

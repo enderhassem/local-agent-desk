@@ -196,6 +196,12 @@ class Center:
         self.store.authorize(body["id"], body["revision"], body["planning"])
         return {"recorded": True}
 
+    def following(self, body):
+        require(isinstance(body, dict) and set(body) == {"id", "following"})
+        require(matches("[0-9a-f]{32}", body["id"]))
+        self.store.set_following(body["id"], body["following"])
+        return {"following": body["following"]}
+
     def summary(self, body):
         require(isinstance(body, dict) and set(body) == {"id","revision","version","fields","note"})
         require(matches("[0-9a-f]{32}", body["id"]) and isinstance(body["note"], str))
@@ -309,7 +315,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized(post=True):
             return self.respond(403, {"error": "Acceso denegado."})
         if self.path not in ("/api/action","/api/assignment","/api/request","/api/decision",
-                             "/api/trial","/api/report-dag","/api/summary","/api/comment"):
+                             "/api/trial","/api/report-dag","/api/summary","/api/comment","/api/following"):
             return self.respond(404, {"error": "Ruta desconocida"})
         try:
             require(self.headers.get_all("Content-Type") == ["application/json"])
@@ -320,6 +326,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/comment":
                 require(self.server.center.store.interactive)
                 result = comments.submit(self.server.center.store,body)
+            elif self.path == "/api/following":
+                result = self.server.center.following(body)
             elif self.path == "/api/summary":
                 result = self.server.center.summary(body)
             elif self.path == "/api/action":

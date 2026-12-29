@@ -158,6 +158,33 @@ catch { document.getElementById('result').textContent='Aislado'; }
             expect(page.locator(".row-stage").first).to_contain_text("Review")
             self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
 
+    def test_follow_from_list_and_remove_from_mobile_detail_across_linear_filters(self):
+        populate(self.root)
+        with panel(self.root) as page:
+            page.locator('[data-view="2"]').click()
+            page.locator("#linearFilter").click()
+            page.locator("[data-preset=all]").click()
+            page.locator("[data-apply-linear]").click()
+            page.locator("[data-case]").filter(has_text="DEMO-1").click()
+            page.locator("#list").get_by_role("button", name="Añadir a Seguimiento · DEMO-5").click()
+            following = page.get_by_role("button", name="Seguimiento · 1")
+            expect(following).to_be_visible()
+            expect(page.locator("#detail h2")).to_contain_text("DEMO-1")
+            page.reload()
+            page.locator('[data-view="2"]').click()
+            expect(page.locator("[data-case]").filter(has_text="DEMO-5")).to_have_count(0)
+            page.set_viewport_size({"width":375, "height":810})
+            following.click()
+            expect(page.locator("#linearFilter")).to_be_hidden()
+            expect(page.locator("[data-case]")).to_have_count(1)
+            expect(page.locator("[data-case]")).to_contain_text("DEMO-5")
+            page.locator("[data-case]").click()
+            remove = page.locator("#detail [data-follow]")
+            expect(remove).to_have_attribute("aria-pressed", "true")
+            remove.click()
+            expect(page.locator("#list .empty")).to_be_visible()
+            expect(page.get_by_role("button", name="Seguimiento · 0")).to_be_visible()
+
     def test_linear_selection_leaves_pull_requests_visible(self):
         populate(self.root)
         with panel(self.root) as page:
