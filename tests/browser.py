@@ -213,6 +213,7 @@ catch { document.getElementById('result').textContent='Aislado'; }
 
     def test_review_of_monitored_pr_keeps_draft_private_until_confirmation(self):
         from contextlib import ExitStack
+        from threading import Event
         from unittest.mock import patch
         import reviews
         store=Ledger(self.root/"personal")
@@ -226,10 +227,13 @@ catch { document.getElementById('result').textContent='Aislado'; }
         store.propose(pid,1,"review")
         target=dict(head="b"*40,base="c"*40)
         sent,lookups,assignments=[],[],[]
+        proceed = Event()
         def run(store,job,stop):
             assignments.append(job["assignment"])
             number=job["id"]
             store.update(job,"running",chat=CHAT[:-1]+str(number+1))
+            job["activity"].add("Claude","Review in progress")
+            proceed.wait(20)
             report=dict(**target,skill=str(reviews.SKILL),verdict="Un hallazgo",summary="Cambia la validación",
                         findings=[dict(title="Sin entrada",body="Falla con **cero** filas.",draft="Check empty inputs.")],
                         limitations="Sin validación externa")
@@ -253,6 +257,14 @@ catch { document.getElementById('result').textContent='Aislado'; }
             page.locator("dialog [data-pick=effort]").select_option("high")
             page.locator("#confirm").click()
             result=page.locator(".pr-review > .review-result")
+            try:
+                result.locator("[data-watch]").click(timeout=10000)
+                expect(page.locator(".watch-events")).to_contain_text("Review in progress")
+                expect(page.locator(".watch .history-id")).not_to_have_text(CHAT)
+                expect(page.locator(".watch [data-desktop]")).to_have_count(0)
+                page.keyboard.press("Escape")
+            finally:
+                proceed.set()
             expect(result.locator("article strong")).to_have_text("cero",timeout=10000)
             self.assertEqual(assignments,[dict(provider="claude",model="claude-sonnet-5-6",effort="high")])
             expect(result).to_contain_text("bbbbbbbb")
@@ -294,8 +306,20 @@ catch { document.getElementById('result').textContent='Aislado'; }
             page.set_viewport_size({"width":390,"height":844})
             page.locator("[data-case]").first.click()
             page.locator('[data-action="investigate"]').click()
-            expect(page.locator("#detail [data-desktop]")).to_be_disabled(timeout=10000)
-            page.locator("#permissions [data-permission]").click(timeout=10000)
+            page.locator("#detail [data-watch]").click(timeout=10000)
+            expect(page.locator("#detail [data-desktop]")).to_have_count(0)
+            feed = page.locator(".watch-events")
+            expect(feed).to_contain_text("Checking input")
+            expect(feed).to_contain_text("Validating <input>")
+            expect(feed.locator("input")).to_have_count(0)
+            expect(page.locator('#detail a[href^="codex:"]')).to_have_attribute("href","codex://threads/"+CHAT)
+            rpc.activity.add("Codex","New update")
+            expect(feed).to_contain_text("New update")
+            page.locator(".watch [data-record]").click()
+            page.locator("dialog [data-watch]").click()
+            expect(feed).to_contain_text("New update")
+            self.assertEqual(len(rpc.inputs),1)
+            page.locator(".watch [data-permission]").click()
             expect(page.locator(".permission-review")).to_contain_text("printf example")
             self.assertTrue(page.locator("dialog").evaluate("d=>d.scrollWidth<=d.clientWidth"))
             page.locator("dialog [data-deny]").click()

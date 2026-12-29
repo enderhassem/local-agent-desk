@@ -417,7 +417,7 @@ def project_command(directory, repo, spec, chat, resume, implement, evidence_onl
     args = [str(BINARY), "--print", "--output-format","stream-json", "--verbose",
             "--setting-sources","user",
             "--model",spec["model"], "--effort",spec["effort"], "--permission-mode",mode,
-            "--input-format","stream-json","--permission-prompts","host",
+            "--input-format","stream-json","--include-partial-messages","--permission-prompts","host",
             "--permission-prompt-tool","stdio","--prompt-suggestions","false",
             "--system-prompt-snapshot","off"]
     if evidence_only:
@@ -442,7 +442,7 @@ def project_environment():
     return env
 
 
-def stream_turn(proc, prompt, chat, stop, ask):
+def stream_turn(proc, prompt, chat, stop, ask, activity=None):
     """Keep stdin open to answer Claude Code's can_use_tool requests on the same turn."""
     lines = queue.Queue()
     errors = bytearray()
@@ -478,6 +478,8 @@ def stream_turn(proc, prompt, chat, stop, ask):
                 break
             event = json.loads(line)
             kind = event.get("type")
+            if activity:
+                activity.claude(event, chat)
             if kind == "control_request":
                 request = event["request"]
                 key = event["request_id"]
@@ -590,7 +592,7 @@ def run(store, job, stop):
                     if repo:
                         def ask(tool, args, partial):
                             return not evidence_only and store.permissions.ask(store,job,chat,stop,tool,args,partial)
-                        events,err = stream_turn(proc,prompt,chat,stop,ask)
+                        events,err = stream_turn(proc,prompt,chat,stop,ask,job.get("activity"))
                         if stop.is_set():
                             store.update(job,"cancelled",note="Se detuvo el proceso local de Claude.")
                             return

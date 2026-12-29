@@ -24,9 +24,16 @@ class AskingProvider(RepositoryProvider):
         pipe = BytesIO()
         host = codex_local.RPC(SimpleNamespace(stdin=pipe))
         host.ask = self.ask
+        host.activity = self.activity
         ids = dict(threadId=chat,turnId=tid)
         events = [
+            dict(method="item/agentMessage/delta",params=dict(ids,turnId="unrelated",delta="other turn")),
+            dict(method="item/started",params=dict(ids,item=dict(type="mcpToolCall", server="fixture",
+                 tool="lookup",arguments={"value":"private input"}))),
+            dict(method="item/completed",params=dict(ids,item=dict(type="mcpToolCall", server="fixture",
+                 tool="lookup",result="private output"))),
             dict(method="item/completed",params=dict(ids,item=dict(type="agentMessage",text="Checking input"))),
+            dict(method="item/agentMessage/delta",params=dict(ids,delta="Validating <input>")),
             dict(method="item/commandExecution/requestApproval",id=17,
                  params=dict(ids,itemId="i1",command="printf example",cwd=self.repo)),
             dict(method="turn/completed",params=dict(threadId=chat,turn=self.previous))
@@ -90,6 +97,9 @@ class PermissionTest(TestCase):
         with local_server(self.root,False,interactive=True) as http:
             prompt = self.wait(http)
             self.assertEqual(request(http,dict(id=prompt["id"],chat=CHAT),"/api/desktop")[0],409)
+            live = request(http)[1]["cases"][0]["live"]
+            self.assertEqual(live["draft"],"Validating <input>")
+            self.assertNotIn("private",json.dumps(live))
             body = dict(prompt,allow=True)
             def reply(data):
                 return request(http,data,"/api/permission")[0]
@@ -103,6 +113,7 @@ class PermissionTest(TestCase):
             self.assertEqual(card["workflow"]["state"],"decision")
             self.assertEqual([a["chat"] for a in card["attempts"]],[CHAT,CHAT])
             self.assertNotIn("permission",card)
+            self.assertNotIn("live",card)
 
     def test_cancel_retires_unanswered_request(self):
         with local_server(self.root,False,interactive=True) as http:

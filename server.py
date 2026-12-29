@@ -11,6 +11,7 @@ import threading
 import time
 import webbrowser
 
+from activity import Activity
 import codex_local
 import claude_local
 import planning
@@ -34,6 +35,7 @@ class Center:
     def __init__(self, store):
         self.store = store
         self.stops = {}
+        self.feeds = {}
         self.lock = threading.RLock()
         self.next_catalog = 0
         self.checked_probe = None
@@ -97,6 +99,9 @@ class Center:
                 if self.store.interactive:
                     pending = self.store.permissions.snapshot()
                     for card in data["cases"]:
+                        feed = self.feeds.get(card["id"])
+                        if feed:
+                            card["live"] = feed.snapshot()
                         if card["id"] in pending:
                             card["permission"] = pending[card["id"]]
                         card["destinations"] = comments.destinations(card)
@@ -197,16 +202,23 @@ class Center:
                     self.store.update(job,"unknown",note="No se confirmó el chat previo. No se creó otro.")
                     return
             provider = self.provider(job)
+            if job.get("repo"):
+                with self.lock:
+                    self.feeds[job["problem"]] = job["activity"] = Activity()
             followup = provider.run(self.store, job, stop)
             if followup:
                 if stop.is_set():
                     self.store.update(followup, "cancelled", note="Se canceló antes de preparar el plan.")
                 else:
+                    if job.get("activity"):
+                        followup["activity"] = job["activity"]
+                        job["activity"].add("Preparando el plan")
                     provider.run(self.store, followup, stop)
         finally:
             with self.lock:
                 if self.stops.get(job["problem"]) is stop:
                     self.stops.pop(job["problem"])
+                    self.feeds.pop(job["problem"], None)
 
     def start(self, job):
         pid = job["problem"]
