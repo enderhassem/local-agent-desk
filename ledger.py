@@ -225,7 +225,8 @@ class Ledger:
                             "Ya existe una investigación local")
                 require(not row or row["monitor_id"] in (None, chat["id"]), "Cambio de chat no autorizado")
                 require(not db.execute("SELECT 1 FROM cases WHERE monitor_id=? AND id<>?", (chat["id"], pid)).fetchone())
-                require(not db.execute("SELECT 1 FROM attempts WHERE chat=? AND (problem<>? OR action='pr_review')", (chat["id"], pid)).fetchone())
+                if not row or row["monitor_id"] != chat["id"]:
+                    require(not db.execute("SELECT 1 FROM attempts WHERE chat=?", (chat["id"],)).fetchone())
                 if "assignment" in chat:
                     db.execute("CREATE TABLE IF NOT EXISTS monitor_specs(chat TEXT PRIMARY KEY,spec TEXT NOT NULL)")
                     spec = json.dumps(chat["assignment"], sort_keys=True)
@@ -744,8 +745,8 @@ class Ledger:
         return dict(demo=self.demo, used=used, capacity=CAPACITY, cases=cards, check=check, workflow=planning.WORKFLOW,
                     catalog=self.catalog, checked=sorted(self.checked), default=DEFAULT)
 
-    def start_review(self, pid, revision, assignment):
-        """Share capacity and chat uniqueness without borrowing the monitor's thread."""
+    def start_review(self, pid, revision, assignment, reuse=None):
+        """Only a verified, explicit continuation may reserve a monitor thread."""
         require(self.interactive and self.repo and not self.demo and not self.read_only)
         spec = validate_choice(assignment, self.catalog)
         with self.db(True) as db:
@@ -765,10 +766,19 @@ class Ledger:
                 raise Conflict("Falta verificar el perfil de Codex.")
             if spec["provider"] == "claude" and not self.claude:
                 raise Conflict("Falta Claude Code.")
-            aid = self._reserve(db, pid, "pr_review", time.time(), None, spec)
+            chat = None
+            if reuse:
+                source = reviews.monitor(db, pr)
+                if (not source or source["monitor_id"] != reuse["chat"] or source["revision"] != reuse["revision"]
+                        or source["monitor_state"] != "completed" or spec["provider"] != "codex"
+                        or reuse["route"] != self.codex_route):
+                    raise Conflict("El chat del monitor cambió. Actualiza el review.")
+                chat = source["monitor_id"]
+            aid = self._reserve(db, pid, "pr_review", time.time(), chat, spec)
             db.execute("INSERT INTO pr_reviews(attempt,pr) VALUES (?,?)", (aid,pr))
             db.execute("UPDATE cases SET revision=revision+1 WHERE id=?", (pid,))
-            return dict(id=aid, action="pr_review", problem=pid, chat=None, assignment=spec,
+            return dict(id=aid, action="pr_review", problem=pid, chat=chat, assignment=spec,
+                        previous=reuse["turn"] if reuse else None, external=bool(reuse),
                         data=data, repo=str((self.root/"reviews"/str(aid)).absolute()),
                         codex_route=self.codex_route if spec["provider"] == "codex" else None)
 
@@ -958,7 +968,9 @@ class Ledger:
         with self.db() as db:
             row = db.execute("SELECT * FROM cases WHERE id=?", (job["problem"],)).fetchone()
             if job["action"] == "pr_review":
-                return bool(row["monitor_state"] not in ("active","unknown") and db.execute(
+                return bool(not db.execute("""SELECT 1 FROM cases WHERE scope_key GLOB ?
+                    AND monitor_state IN ('active','unknown')""", (origin_key(row["scope_key"])+"/*",)).fetchone()
+                    and db.execute(
                     """SELECT 1 FROM attempts WHERE id=? AND problem=? AND action='pr_review'
                        AND state IN ('starting','running')""", (job["id"],job["problem"])).fetchone())
             latest = self.latest(db, job["problem"])

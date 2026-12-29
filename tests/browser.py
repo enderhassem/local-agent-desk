@@ -211,6 +211,66 @@ catch { document.getElementById('result').textContent='Aislado'; }
                 self.assertEqual(opened.value.status,202)
                 self.assertEqual(launch.call_args.args[0][-3:],["--desktop","--resume",CHAT])
 
+    def test_external_review_streams_then_offers_new_or_same_chat(self):
+        from contextlib import ExitStack
+        from time import time
+        from unittest.mock import patch
+        from test_implementation import profile
+        from test_reviews import pr as review_pr
+        store = Ledger(self.root/"personal")
+        (self.root/".git").mkdir()
+        (store.root/"repositories.json").write_text(json.dumps(
+            {"default":str(self.root),"github":["example/project"]}))
+        store.observe(review_pr(chat=dict(id=CHAT,state="active")))
+        state, message = "active", "Comparando las ramas"
+        assignment = dict(provider="codex",model="gpt-6.2-astra",effort="medium")
+        turn = CHAT[:-1]+"2"
+        def read(store,chat,scope):
+            now = time()
+            return dict(chat=chat,state=state,assignment=assignment,turn=turn,
+                        reusable=state=="completed",reason="",updated=now,
+                        events=[dict(label="Codex",text=message,at=now)])
+        submitted = []
+        def intercept(route):
+            submitted.append(route.request.post_data_json)
+            route.fulfill(status=202,json={})
+        with ExitStack() as stack:
+            stack.enter_context(patch("server.Center.refresh_codex",profile))
+            stack.enter_context(patch("external_reviews.read",read))
+            stack.enter_context(patch("claude_local.BINARY",Path("/usr/bin/false")))
+            page = stack.enter_context(panel(self.root))
+            page.route("**/api/review",intercept)
+            page.get_by_role("button",name="Reviews · 1").click()
+            expect(page.locator("[data-case]")).to_contain_text("Review externo en curso",timeout=10000)
+            detail = page.locator(".pr-review")
+            expect(detail).to_contain_text("Review externo en curso")
+            expect(detail.locator("[data-review]:enabled,[data-reuse-review]:enabled,[data-cancel-review]")).to_have_count(0)
+            page.set_viewport_size({"width":390,"height":844})
+            page.locator("[data-case]").click()
+            detail.locator("[data-watch-external]").click()
+            feed = page.locator("dialog .watch-events")
+            expect(feed).to_contain_text(message,timeout=10000)
+            message = "Verificando los cambios"
+            expect(feed).to_contain_text(message,timeout=10000)
+            self.assertTrue(page.locator("dialog").evaluate("el => el.scrollWidth <= el.clientWidth"))
+            page.keyboard.press("Escape")
+            state = "completed"
+            expect(detail.locator("[data-review]")).to_be_enabled(timeout=15000)
+            detail.locator("[data-review]").click()
+            page.locator("dialog [data-pick=provider]").select_option("claude")
+            page.locator("dialog [data-pick=model]").select_option("claude-sonnet-5-6")
+            expect(page.locator("#confirm")).to_be_enabled()
+            page.keyboard.press("Escape")
+            detail.locator("[data-reuse-review]").click()
+            expect(page.locator("dialog")).to_contain_text(CHAT)
+            expect(page.locator("dialog")).to_contain_text(assignment["model"])
+            self.assertEqual(submitted,[])
+            with page.expect_response("**/api/review"):
+                page.locator("#confirm").click()
+            request, = submitted
+            self.assertEqual(request["reuse"],dict(chat=CHAT,turn=turn))
+            self.assertEqual(request["assignment"],assignment)
+
     def test_review_of_monitored_pr_keeps_draft_private_until_confirmation(self):
         from contextlib import ExitStack
         from threading import Event
@@ -247,6 +307,7 @@ catch { document.getElementById('result').textContent='Aislado'; }
                                ("claude_local.run",run),("reviews.instructions",lambda job:"Review"),
                                ("review_source.prepare",lambda store,job:target),("comments.connection",connect)]:
                 stack.enter_context(patch(name,value))
+            stack.enter_context(patch("external_reviews.read",return_value=None))
             recheck=stack.enter_context(patch("review_source.target",return_value=target))
             page=stack.enter_context(panel(self.root))
             page.get_by_role("button",name="Reviews · 1").click()

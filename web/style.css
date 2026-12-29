@@ -444,6 +444,10 @@ dialog .actions .secondary { margin-top:0 }
 .pr-review h3 { display: flex; align-items: center; gap: 7px; color: var(--ink) }
 .pr-review h3 svg { color: var(--blue) }
 .pr-review > small { margin-top: 7px }
+.pr-review .local-review { margin-top: 16px; color: var(--ink) }
+.pr-review .thread-id { margin-top: 4px }
+.pr-review .watch-actions + .actions { padding-top: 12px; border-top: 1px solid var(--line) }
+.case-chat:has(> .actions:empty:only-child) { display: none }
 .review-result { font-size: 13px; color: #40516e; border-top: 1px solid var(--line); padding-top: 11px; margin-top: 12px }
 .review-result > small { margin-block: 4px; overflow-wrap: anywhere }
 .review-result h4 { margin: 13px 0 6px; color: var(--ink); font-size: 14px }
@@ -500,3 +504,4 @@ dialog:has(.watch) { width:min(700px,94vw) }
 .watch-events time { color:var(--muted); margin-left:auto; font-size:12px }
 .watch-events p { white-space:pre-wrap; margin-top:4px; line-height:1.55 }
 .watch-footer { margin-bottom:12px }
+.watch[data-external] .watch-footer { font-size: 13px; color: var(--muted) }

@@ -12,12 +12,13 @@ from uuid import uuid4
 
 import claude_local
 import codex_local
+import external_reviews
 from ledger import Conflict, Ledger
 from providers import DEFAULT
 from server import Center
 import reviews
 from snapshots import utc
-from test_center import local_server, request
+from test_center import CHAT, local_server, request
 from test_codex import RepositoryProvider
 from test_work import wait_for_agent
 
@@ -135,6 +136,83 @@ class Reviews(TestCase):
             self.assertEqual(item["report"]["verdict"],"One issue")
             with self.assertRaises(Conflict):
                 self.store.review_target(pid,item["id"])
+
+    def test_external_activity_is_scoped_and_an_interrupted_snapshot_is_not_a_close(self):
+        scope = pr()["scope"]
+        store = self.store
+        store.codex_route = codex_local.route_identity(self.rpc.call("account/read"))
+        turn = dict(id=str(uuid4()), status="interrupted", completedAt=None,
+                    items=[dict(type="userMessage", content=[dict(type="text",text=f"Review example/project PR #7 HEAD {HEAD}")])])
+        def reader(method, **params):
+            if method == "thread/read":
+                return dict(thread=dict(self.rpc.call(method)["thread"],updatedAt=time.time(),status=dict(type="notLoaded")))
+            if method == "thread/turns/list":
+                return dict(data=[turn])
+            if method == "thread/items/list":
+                return dict(data=[dict(turnId=turn["id"],item=item,completedAtMs=1000) for item in [
+                    dict(type="agentMessage",text="Checking branch"), dict(type="reasoning",text="private"),
+                    dict(type="commandExecution",command="private",aggregatedOutput="private",status="completed")]])
+            if method == "account/read":
+                return self.rpc.call(method)
+            raise AssertionError(method)
+        with patch("codex_local.connect") as client:
+            client.return_value.__enter__.return_value.call.side_effect = reader
+            observed = external_reviews.read(store,CHAT,scope)
+            self.assertEqual(observed["state"],"active")
+            self.assertFalse(observed["reusable"])
+            self.assertEqual([e["label"] for e in observed["events"]],["Comando","Codex"])
+            self.assertEqual(observed["events"][-1]["text"],"Checking branch")
+            self.assertNotIn("private",json.dumps(observed))
+            for change in (dict(number=17),dict(sha=BASE),dict(repo="other/project")):
+                self.assertIsNone(external_reviews.read(store,CHAT,dict(scope,**change)))
+            turn.update(status="completed",completedAt=time.time())
+            self.assertTrue(external_reviews.read(store,CHAT,scope)["reusable"])
+
+    def test_external_close_frees_slot_and_only_explicit_repeat_resumes_the_same_turn(self):
+        self.store.observe(pr(chat=dict(id=CHAT,state="active")))
+        turn = str(uuid4())
+        self.rpc.previous = dict(id=turn,status="completed",completedAt=time.time())
+        self.answer()
+        external = dict(chat=CHAT,turn=turn,assignment=DEFAULT,state="completed",reusable=True,
+                        reason="",events=[],updated=time.time())
+        reuse = dict(chat=CHAT,turn=turn)
+        with patch("external_reviews.read",return_value=external):
+            with self.start() as http:
+                wait_for_agent(http)
+                self.assertEqual(request(http)[1]["used"],0)
+            with self.start() as http:
+                card, = request(http)[1]["cases"]
+                self.assertEqual(card["chat"]["state"],"completed")
+                self.assertEqual(card["stage"],"review")
+                self.assertEqual(self.submit(http,card,reuse=dict(reuse,prompt="anything"))[0],400)
+                self.assertEqual(self.submit(http,card,reuse=dict(reuse,chat=str(uuid4())))[0],409)
+                self.assertEqual(self.submit(http,card,reuse=dict(reuse,turn=str(uuid4())))[0],409)
+                self.assertEqual(self.submit(http,card,reuse=reuse,assignment=dict(DEFAULT,effort="low"))[0],409)
+                self.assertEqual(self.rpc.inputs,[])
+                with ThreadPoolExecutor(3) as pool:
+                    codes = list(pool.map(lambda _:self.submit(http,card,reuse=reuse)[0],range(3)))
+                self.assertCountEqual(codes,[202,409,409])
+                wait_for_agent(http)
+                latest, = request(http)[1]["cases"][0]["review"]["history"]
+                self.assertEqual((latest["state"],latest["chat"]),("completed",CHAT))
+                self.assertIsNotNone(latest["report"])
+                submitted, = self.rpc.inputs
+                self.assertEqual(submitted["threadId"],CHAT)
+                self.assertEqual(submitted["sandboxPolicy"]["type"],"readOnly")
+                self.store.observe(pr(age=1,chat=dict(id=CHAT,state="completed")))
+
+    def test_turn_changed_after_confirmation_does_not_send_or_start_another_chat(self):
+        self.store.observe(pr(chat=dict(id=CHAT,state="completed")))
+        reuse = dict(chat=CHAT,turn=str(uuid4()))
+        self.rpc.previous = dict(id=str(uuid4()),status="inProgress")
+        observed = dict(reuse,state="completed",assignment=DEFAULT,reusable=True,updated=time.time())
+        with patch("external_reviews.read",return_value=observed), self.start() as http:
+            card, = request(http)[1]["cases"]
+            self.assertEqual(self.submit(http,card,reuse=reuse)[0],202)
+            wait_for_agent(http)
+            last, = request(http)[1]["cases"][0]["review"]["history"]
+            self.assertEqual(last["state"],"blocked")
+            self.assertEqual(self.rpc.inputs,[])
 
     def test_monitor_blocks_review_then_only_the_matching_review_can_be_cancelled(self):
         chat = str(uuid4())

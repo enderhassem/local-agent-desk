@@ -94,6 +94,12 @@ def current(db, pr):
                       ORDER BY observed DESC,rowid DESC LIMIT 1""", (pr+"/*",)).fetchone()
 
 
+def monitor(db, pr):
+    return db.execute("""SELECT * FROM cases WHERE scope_key GLOB ? AND monitor_id IS NOT NULL
+                      ORDER BY monitor_state IN ('active','unknown') DESC, observed DESC, rowid DESC LIMIT 1""",
+                      (pr+"/*",)).fetchone()
+
+
 def unavailable(support):
     # A review delivered elsewhere does not close the PR. A new revision may need a fresh look.
     return support and (support.get("superseded") or support.get("notice") or support.get("status") == "withdrawn")
@@ -152,6 +158,9 @@ def attach(store, db, cards, full):
             continue
         why = "Solicitud retirada o reemplazada." if unavailable(support) else reason(store,db,row,card,full)
         card["review"] = dict(history=items,reason=why)
+        source = monitor(db, pr)
+        if source:
+            card["review"]["monitor"] = source["id"]
 
 
 def prepare(store, job):

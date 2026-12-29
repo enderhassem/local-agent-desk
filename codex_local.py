@@ -393,14 +393,14 @@ def preflight(rpc, expected, probe, spec=DEFAULT, route=None, native=False):
         raise Blocked("Cambió la cuenta de Codex. No se enviaron datos.")
 
 
-def read_turn(rpc, chat, expected, personal=False, spec=DEFAULT):
+def read_turn(rpc, chat, expected, personal=False, spec=DEFAULT, summary=False):
     thread = rpc.call("thread/read", threadId=chat)["thread"]
     if thread["id"] != chat or thread["status"]["type"] not in ("idle", "notLoaded"):
         raise ProtocolError()
     if personal and (thread.get("model"), thread.get("reasoningEffort"), thread.get("modelProvider")) != (
             spec["model"], spec["effort"], "openai"):
         raise Blocked("El modelo o esfuerzo guardado no coincide con lo solicitado.")
-    turns = rpc.call("thread/turns/list", threadId=chat, limit=1, sortDirection="desc", itemsView="full")["data"]
+    turns = rpc.call("thread/turns/list", threadId=chat, limit=1, sortDirection="desc", itemsView="summary" if summary else "full")["data"]
     if not expected or not turns or turns[0]["id"] != expected:
         raise ProtocolError()
     return turns[0]
@@ -446,6 +446,9 @@ def history_profile(store, job):
                                   WHERE problem=? AND chat=? AND verified IS NOT NULL
                                   ORDER BY attempts.id DESC LIMIT 1""", (job["problem"],job["chat"])).fetchone()
         if job.get("previous") and (not prior or prior["turn"] != job["previous"]):
+            # External reviews have a verified monitor reservation instead of a local receipt.
+            if job["action"] == "pr_review" and repo and job.get("external") and not prior:
+                return False, "native:"+route
             raise Blocked("Falta comprobar el último turno del chat.")
         if prior and prior["receipt"] not in ((route, "native:"+route) if repo else (route,)):
             raise Blocked("No se verificó la cuenta del turno anterior. Se conserva el historial.")
@@ -454,7 +457,10 @@ def history_profile(store, job):
 
 
 def check_previous(rpc, job, store, spec):
-    previous = read_turn(rpc, job["chat"], job["previous"], not store.demo, spec)
+    external = job["action"] == "pr_review"
+    previous = read_turn(rpc, job["chat"], job["previous"], not store.demo, spec, summary=external)
+    if external and (not previous.get("completedAt") or terminal(previous) != "completed"):
+        raise Blocked("El turno externo aún no tiene un cierre verificado.")
     state = terminal(previous)
     if state == "unknown" or (state != "completed" and not (store.interactive and job["action"] == "resume")):
         raise ProtocolError()
@@ -569,6 +575,8 @@ def run(store, job, stop, client=None):
         store.update(job, "unknown" if sent or (started and not chat) else "blocked", note=str(exc))
     except Exception:
         state = "unknown" if started or chat else "failed"
+        if job["action"] == "pr_review" and job["chat"] and not sent:
+            state = "blocked"
         store.update(job, state, note="Codex no confirmó la sesión o el turno. No se repetirá automáticamente.")
 
 
