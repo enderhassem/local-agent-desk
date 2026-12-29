@@ -70,8 +70,9 @@ const caseTag = (c, current) => c.historical ? tag("history", c.status==="failed
 const active = c => ["active","starting","running"].includes(c.chat?.state);
 const waiting = c => c.pending || c.claims?.some(s=>s.state==="blocked") || c.status === "decision";
 const needs = c => waiting(c) || c.workflow?.state === "incomplete" || ["unknown","failed","blocked","cancelled"].includes(c.chat?.state);
+const checkName = attempt => attempt?.action?.startsWith("check_") ? stages[attempt.action.slice(6)] : "";
 const phase = c => c.workflow && c.workflow.state !== "stale" ? c.workflow.stage
-  : active(c) && c.stage === "detected" ? "investigating" : c.stage;
+  : active(c) && !checkName(c.attempts[0]) && c.stage === "detected" ? "investigating" : c.stage;
 const atCutoff = c => c.historical && (!c.workflow || c.workflow.state === "stale");
 const stageLabel = c => atCutoff(c) ? "Etapa al corte" : ["decision","authorized"].includes(c.workflow?.state) ? "Etapa pendiente" : "Etapa actual";
 function stageState(c) {
@@ -244,7 +245,9 @@ function render() {
   $("#account").innerHTML = `${icon("shield")}<div class="launch-info">
     <strong>${data.interactive ? "Agentes locales" : data.passive ? "Solo consulta" : "Casos autorizados"}</strong>
     <div class="connections"><span>Codex · ${codex}</span><span>${claude}</span></div></div>
-    <div class="launch-buttons"><button class="secondary" data-access>Conexiones</button>
+    <div class="launch-buttons">
+    ${data.native ? '<button class="secondary" data-skills>Skills</button>' : ""}
+    <button class="secondary" data-access>Conexiones</button>
     ${data.interactive ? '<button class="primary" data-report>+ Registrar fallo</button>' : ""}</div>`;
   const visible = data.cases.filter(matchesLinear);
   const followed = followedCases(data.cases);
@@ -406,6 +409,8 @@ async function save(c, path, extra) {
 }
 
 function flowSummary(c) {
+  const check = checkName(c.attempts[0]);
+  if (check && active(c)) return "Comprobando · " + check;
   const w = c.workflow;
   if (!w || c.stage==="validated") return "";
   if (w.state === "decision") return "Plan listo · Falta tu autorización para implementar";
@@ -435,7 +440,7 @@ function flowPanel(c) {
   return `<section class="flow">
     <div class="spread"><h3>${w.implementation ? "Implementación" : w.state==="decision" ? "Necesita decisión" : "Investigación y plan"}</h3>
       <small>Turno ${w.implementation ? "3" : w.planning ? "2" : "1"}</small></div>
-    <small>${safe(specLabel(first?.assignment))} · ${utc(c.attempts[0].updated)}</small>
+    <small>${safe(specLabel(first?.assignment))} · ${utc((result || c.attempts.find(a=>a.id===w.planning) || first).updated)}</small>
     ${flowSummary(c) ? `<p class="flow-status">${safe(flowSummary(c))}</p>` : ""}
     ${first?.verified && first.state==="completed" ? `<h3>Diagnóstico</h3>${md.render(first.note)}` : ""}
     ${plan ? planText(plan,w.state==="stale"?"Plan anterior":"Plan propuesto") : ""}
@@ -476,8 +481,7 @@ function caseText(c) {
   else if (c.scope.kind==="pr") status=c.evidence;
   else if (c.stage!=="detected") status=stages[c.stage];
   else if (c.status==="working") status="El caso sigue abierto.";
-  const excerpt = diagnosis.length>360 ? diagnosis.slice(0,357)+"…" : diagnosis;
-  const problem = excerpt || (c.scope.kind==="pr" ? "Aún falta la descripción del cambio que propone el PR." : c.evidence);
+  const problem = diagnosis || (c.scope.kind==="pr" ? "Aún falta la descripción del cambio que propone el PR." : c.evidence);
   return {problem, status, blocked:reason, result, ...saved};
 }
 
@@ -515,19 +519,19 @@ function editSummary(c) {
   const hints = caseText(c);
   const labels = {...summaryLabels, problem:c.scope.kind==="pr" ? "Qué cambia el PR y por qué" : "Problema o fallo"};
   const param = (p={}) => `<div class="parameter">
-    <textarea aria-label="Parámetro" rows="2" placeholder="Opción" maxlength="80" required>${safe(p.name)}</textarea>
-    <textarea aria-label="Valor" rows="2" placeholder="Valor o efecto" maxlength="240" required>${safe(p.value)}</textarea>
+    <textarea aria-label="Parámetro" rows="2" placeholder="Opción" required>${safe(p.name)}</textarea>
+    <textarea aria-label="Valor" rows="2" placeholder="Valor o efecto" required>${safe(p.value)}</textarea>
     <button class="icon" type="button" aria-label="Quitar parámetro" data-remove>${icon("close")}</button></div>`;
   dialog("Editar resumen", `<p>Escribe en Markdown. Puedes incluir tablas, bloques de código y diagramas Mermaid. Deja un campo vacío para volver al texto automático.</p>
     <div class="editor-tabs"><button type="button" aria-pressed="true">Escribir</button><button type="button" aria-pressed="false">Vista previa</button></div>
     <form class="summary-form">
       <div class="editor-fields">
       ${Object.entries(labels).map(([key,label])=>`<label>${label}
-        <textarea name="${key}" rows="${key==="problem"?3:2}" maxlength="${key==="problem"?1200:600}"
+        <textarea name="${key}" rows="${key==="problem"?3:2}"
           placeholder="${safe(hints[key] || "Opcional")}">${safe(original[key])}</textarea></label>`).join("")}
       <div class="spread"><h4>Opciones y parámetros</h4><button type="button" class="text" data-add-param>+ Añadir</button></div>
       <div class="parameters">${(original.parameters || []).map(param).join("")}</div>
-      <label>Añadir una nota a la cronología<textarea name="note" rows="2" maxlength="600" placeholder="Decisión, comentario o evento relevante"></textarea></label>
+      <label>Añadir una nota a la cronología<textarea name="note" rows="2" placeholder="Decisión, comentario o evento relevante"></textarea></label>
       </div><div class="preview" hidden></div>
       <p role="alert" hidden></p>
       <div class="actions"><button class="secondary" type="button" data-dismiss>Cancelar</button>
@@ -535,15 +539,13 @@ function editSummary(c) {
     </form>`);
   const form = modal.querySelector("form"), rows = form.querySelector(".parameters");
   const add = form.querySelector("[data-add-param]");
-  add.disabled = rows.childElementCount>=10;
   add.onclick = () => {
     rows.insertAdjacentHTML("beforeend",param());
-    add.disabled = rows.childElementCount>=10;
     rows.lastElementChild.querySelector("textarea").focus();
   };
   rows.onclick = e => {
     const remove = e.target.closest("[data-remove]");
-    if (remove) { remove.parentElement.remove(); add.disabled=false; }
+    if (remove) remove.parentElement.remove();
   };
   const parameters = () => [...rows.children].map(row=>({name:row.children[0].value.trim(),value:row.children[1].value.trim()}));
   const tabs = [...modal.querySelectorAll(".editor-tabs button")];
@@ -614,6 +616,8 @@ function detail(c) {
   const quick = data.interactive && (launch || Object.values(c.launch_options || {}).some(
     option=>option.actions.some(a=>launches.includes(a))));
   const button = a => `<button class="${launches.includes(a)?"primary":"secondary"}" data-action="${a}" ${sending || (dirty && launches.includes(a)) ?"disabled":""}>${icon(actions[a][1])}${actionLabel(a)}</button>`;
+  const canCheck = data.native && ["investigate","resume"].includes(launch) &&
+    !["decision","authorized"].includes(c.workflow?.state);
   const controls = quick ? available.actions.filter(a=>a!==launch) : available.actions;
   const problem = last?.note && ["blocked","failed","unknown"].includes(last.state);
   const links = Object.entries(c.links || {}).map(([name,url]) =>
@@ -632,8 +636,10 @@ function detail(c) {
       ${problem && last.note!==brief.blocked ? `<div class="result red" role="status">${md.render(last.note)}</div>` : ""}
       ${quick ? `<div class="quick-start">
         ${picker(c)}
-        ${launch ? `<div class="actions">${button(launch)}</div>
-          <small>Dos turnos con cuota de ${providerNames[selectedSpec(c).provider]}. Se detiene antes de implementar.</small>` :
+        ${launch ? `<div class="actions">${button(launch)}
+          ${canCheck ? `<button class="secondary" data-check="${launch}" ${dirty || sending?"disabled":""}>Comprobar etapa</button>` : ""}</div>
+          <small>Investigar y planificar usa dos turnos de ${providerNames[selectedSpec(c).provider]}. Se detiene antes de implementar.</small>
+          ${data.native ? "<small>El agente recibe el caso con su resumen, notas e historial. Puede consultar el shell y los MCP.</small>" : ""}` :
           `<p class="agent-info">${safe(available.reason)}</p>`}
       </div>` : ""}
       ${c.historical ? '<p class="historical">La evidencia corresponde a la fecha indicada. Estado actual sin confirmar.</p>' : ""}
@@ -651,6 +657,9 @@ function detail(c) {
         <div class="actions">${Object.keys(c.destinations).map(service=>`<button class="secondary" data-comment="${safe(service)}">${safe(service)} ${icon("right")}</button>`).join("")}</div>
         <small>Revisa el destino y el texto antes de enviar.</small></div>` : ""}
     </section>
+    ${checkName(last) ? `<section class="stage-report"><div class="spread"><h3>Comprobación · ${checkName(last)}</h3>${tag(last.state)}</div>
+      <small>${utc(last.updated)} · La etapa se conserva</small>
+      ${last.state==="completed" ? md.render(last.note,"result") : ""}</section>` : ""}
     ${flowPanel(c)}
     <section>
       ${quick ? "" : picker(c)}
@@ -658,7 +667,7 @@ function detail(c) {
       ${c.chat ? `<small class="applied">${c.chat.owner==="monitor"?"Fuente":last?.effective?"Verificado":"Solicitado"} · ${safe(specLabel(c.chat.assignment))}</small>` : ""}
       ${c.chat?.id ? `<a class="thread-id" href="#chat/${c.chat.id}" data-chat>${safe(c.chat.id)}${icon("open")}</a>` : ""}
       ${last?.verified ? `<div class="proof">${icon("done")}ID y turno verificados · ${utc(last.verified).slice(11)}</div>` : ""}
-      ${!problem && last?.note && !(c.workflow && last.state==="completed") ? md.render(last.note,"result") : ""}
+      ${!problem && last?.note && !((c.workflow || checkName(last)) && last.state==="completed") ? md.render(last.note,"result") : ""}
       ${!quick && available.reason ? `<p class="agent-info">${safe(available.reason)}</p>` : ""}
       ${!quick && launch ? `<div class="agent-info">${icon("shield")}${safe(specLabel(selectedSpec(c)))}</div>` : ""}
       <div class="actions">${controls.map(button).join("")}</div>
@@ -694,7 +703,7 @@ function historyFor(c, id = c.chat?.id) {
     : "Historial del registro local. Verificar el ID relee el turno sin enviar mensajes.";
   dialog("Historial de chats", `<p>${md.compact(c.title)}</p><code class="history-id">${safe(id || "ID no confirmado")}</code>
     <p>${notice}</p>${c.attempts.map(a=>`<div class="attempt"><div class="spread">
-      <h3>${a.action==="implement"?"Implementación":a.action==="plan"?"Plan":a.action==="resume"?"Continuación":"Investigación"} · #${a.id}</h3>${tag(a.state)}</div>
+      <h3>${checkName(a) ? "Comprobación · "+checkName(a) : a.action==="implement"?"Implementación":a.action==="plan"?"Plan":a.action==="resume"?"Continuación":"Investigación"} · #${a.id}</h3>${tag(a.state)}</div>
       <small>${a.effective?"Verificado":"Solicitado"} · ${safe(specLabel(a.assignment))}</small>
       <small>Chat · ${a.chat ? `<a href="#chat/${safe(a.chat)}" data-history="${safe(a.chat)}"><code>${safe(a.chat)}</code></a>` : "Sin ID"}</small>
       <small>Inicio · ${utc(a.started)}</small><small>Último cambio · ${utc(a.updated)}</small>
@@ -733,6 +742,99 @@ async function api(path, body) {
   if (!response.ok) throw new Error(result.error || "No se recibió confirmación.");
   return result;
 }
+async function skillDialog(c, action) {
+  let skills;
+  try { skills = await api("/api/skills"); }
+  catch (error) { return notify(error.message); }
+  if (modal.open) return;
+  const options = skills.filter(s=>!c || s.check).map(s=>
+    `<option value="${s.stage}" ${c && phase(c)===s.stage?"selected":""}>${stages[s.stage]}</option>`).join("");
+  const selector = `<label>Etapa<select id="skill-stage">${options}</select></label>`;
+  if (c) {
+    const spec = selectedSpec(c);
+    dialog("Comprobar etapa", `<p>${md.compact(c.title)}</p>
+      <div class="skill-editor">${selector}</div>
+      <p>Un turno de consulta con ${safe(specLabel(spec))}. El agente recibe el contexto y el historial del caso.
+      La comprobación no avanza la etapa ni ejecuta un merge o un deploy.</p>
+      <div class="preview" id="skill-preview"></div>`,
+      ()=>send(c,action,true,undefined,spec,$("#skill-stage").value));
+    $("#confirm").textContent = "Comprobar etapa";
+    const select = $("#skill-stage");
+    select.onchange = () => {
+      $("#skill-preview").innerHTML = md.render(skills.find(s=>s.stage===select.value).body);
+      md.diagrams($("#skill-preview"));
+    };
+    select.onchange();
+    return;
+  }
+  dialog("Skills por etapa", `<div class="skill-editor summary-form">
+    <p>Las ediciones se guardan en este Mac y se aplican a los próximos turnos de todos los casos.
+    Los permisos y el formato de respuesta los controla el panel.</p>
+    <div class="spread">${selector}<small id="skill-version"></small></div>
+    <small id="skill-use"></small>
+    <div class="editor-tabs"><button aria-pressed="true">Escribir</button><button aria-pressed="false">Vista previa</button></div>
+    <textarea aria-label="Instrucciones en Markdown" rows="13" spellcheck="false"></textarea>
+    <div class="preview" hidden></div>
+    <p role="status"></p>
+    <div class="actions"><button class="secondary" data-reset-skill>Restaurar original</button>
+      <button class="primary" data-save-skill>Guardar skill</button></div>
+  </div>`);
+  const editor = modal.querySelector(".skill-editor");
+  const select = editor.querySelector("select"), input = editor.querySelector("textarea");
+  const status = editor.querySelector("[role=status]"), preview = editor.querySelector(".preview");
+  const tabs = [...editor.querySelectorAll(".editor-tabs button")];
+  const reset = editor.querySelector("[data-reset-skill]"), save = editor.querySelector("[data-save-skill]");
+  const current = () => skills.find(s=>s.stage===select.value);
+  function showPreview(show) {
+    input.hidden = show;
+    preview.hidden = !show;
+    tabs.forEach((tab,i)=>tab.setAttribute("aria-pressed", String(i===Number(show))));
+    if (show) {
+      preview.innerHTML=md.render(input.value);
+      md.diagrams(preview);
+    }
+  }
+  function sync() {
+    const dirty = input.value !== current().body;
+    select.disabled = dirty;
+    save.disabled = !dirty || !input.value.trim();
+    reset.disabled = !current().custom && !dirty;
+    status.textContent = dirty ? "Guarda o restaura antes de cambiar de etapa." : "";
+  }
+  function loadSkill() {
+    const skill = current();
+    editor.querySelector("#skill-version").textContent = skill.custom ? "Personalizada · v"+skill.version : "Original";
+    editor.querySelector("#skill-use").textContent = skill.check ? "Desde Comprobar etapa · Un turno de consulta." :
+      skill.stage==="implementation" ? "Se usa al autorizar el plan para esta copia local." :
+      skill.stage==="plan" ? "Segundo turno del mismo chat · Puede consultar el shell y los MCP." :
+      "Primer turno de Investigar y planificar.";
+    input.value = skill.body;
+    showPreview(false);
+    sync();
+  }
+  async function persist(body) {
+    const skill = current();
+    select.disabled = save.disabled = reset.disabled = input.disabled = true;
+    try {
+      const saved = await api("/api/skills", {stage:skill.stage, version:skill.version, body});
+      Object.assign(skill, saved);
+      loadSkill();
+      status.textContent = body===null ? "Skill original restaurada." : "Skill guardada en este Mac.";
+    } catch (error) {
+      sync();
+      status.textContent = error.message;
+    } finally { input.disabled=false; }
+  }
+  tabs.forEach((tab,i)=>tab.onclick=()=>showPreview(i===1));
+  input.oninput = sync;
+  select.onchange = loadSkill;
+  save.onclick = ()=>persist(input.value);
+  reset.onclick = ()=>{
+    if (confirm("¿Restaurar la skill original de "+stages[select.value]+" y descartar las ediciones?")) persist(null);
+  };
+  loadSkill();
+}
+
 function accessHelp() {
   const checked = data.checked || [];
   dialog("Conexiones", `
@@ -806,7 +908,7 @@ async function refresh(force=false) {
     $("#loader").hidden = true;
     $("#alert").textContent = "Sin conexión al panel. Si el servidor está detenido, haz doble clic en Abrir.command en el Mac.";
     $("#alert").hidden = false;
-    document.querySelectorAll("[data-action],[data-authorize],[data-report],[data-follow]").forEach(b=>b.disabled=true);
+    document.querySelectorAll("[data-action],[data-authorize],[data-report],[data-follow],[data-check],[data-skills]").forEach(b=>b.disabled=true);
   } finally {
     loading = false;
     if (pendingRefresh) { pendingRefresh = false; refresh(true); }
@@ -828,18 +930,18 @@ async function toggleFollow(button) {
     ($(`${target} ${selector}`) || $("nav [aria-current]"))?.focus({preventScroll:true});
   }
 }
-async function send(c, action, confirmed, steps, assignment) {
+async function send(c, action, confirmed, steps, assignment, check) {
   if (sending) return;
   sending = true;
-  document.querySelectorAll("[data-action]").forEach(b=>b.disabled=true);
+  document.querySelectorAll("[data-action],[data-check]").forEach(b=>b.disabled=true);
   try {
     const workflow = supportsPlan() && launches.includes(action) ? "investigate_plan" : undefined;
-    await api("/api/action", {id:c.id, revision:c.revision, chat:c.chat?.id || null, action, confirmed,steps,workflow,assignment});
+    await api("/api/action", {id:c.id, revision:c.revision, chat:c.chat?.id || null, action, confirmed,steps,workflow,assignment,check});
     if (workflow) draft=undefined;
-    if (selected===c.id && (workflow || ["take","take_investigate"].includes(action))) {
+    if (!check && selected===c.id && (workflow || ["take","take_investigate"].includes(action))) {
       view=2; filter=""; $("#search").value="";
     }
-    notify(({investigate:"Investigación iniciada", resume:"Continuación solicitada", cancel:"Cancelación solicitada",
+    notify(check ? "Comprobación solicitada · " + stages[check] : ({investigate:"Investigación iniciada", resume:"Continuación solicitada", cancel:"Cancelación solicitada",
       inspect:"ID y turno verificados", take:"Tomada localmente", take_investigate:"Tomada localmente · investigación reservada",
       restart:"Nuevo chat solicitado",prepare_claim:"Solicitud registrada · falta conector autorizado"})[action]);
   } catch (error) { notify(error.message); }
@@ -893,6 +995,8 @@ document.addEventListener("click", event => {
   }
   if (d.comment) return composeComment(c, d.comment);
   if ("editSummary" in d) return editSummary(c);
+  if ("skills" in d) return skillDialog();
+  if (d.check) return skillDialog(c, d.check);
   if ("access" in d) return accessHelp();
   if ("report" in d) return reportDag();
   if ("dismiss" in d) return modal.close();

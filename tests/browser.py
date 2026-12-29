@@ -143,6 +143,28 @@ catch { document.getElementById('result').textContent='Aislado'; }
             expect(page.locator("dialog .comment-form a")).to_have_attribute("href","https://github.com/demo/repo/pull/3#issuecomment-1")
             self.assertEqual(sent,["Reviewed"])
 
+    def test_personal_skill_preview_and_stage_check_on_mobile(self):
+        from unittest.mock import patch
+        from test_implementation import setup, profile, respond
+        setup(self.root)
+        with patch("server.Center.refresh_codex",profile), patch("codex_local.run",side_effect=respond), panel(self.root) as page:
+            page.set_viewport_size({"width":390,"height":844})
+            page.locator("[data-skills]").click()
+            page.locator("#skill-stage").select_option("detected")
+            page.locator(".skill-editor textarea").fill("Verify **the source**")
+            page.get_by_role("button",name="Vista previa").click()
+            expect(page.locator("dialog .preview strong")).to_have_text("the source")
+            page.locator("[data-save-skill]").click()
+            expect(page.locator("#skill-version")).to_contain_text("Personalizada")
+            self.assertTrue(page.locator("dialog").evaluate("d=>d.scrollWidth<=d.clientWidth"))
+            page.locator("dialog [data-dismiss]").click()
+            page.locator("[data-case]").first.click()
+            page.locator("[data-check]").click()
+            expect(page.locator("#skill-preview strong")).to_have_text("the source")
+            page.locator("#confirm").click()
+            expect(page.locator(".stage-report .result")).to_have_text("Local",timeout=10000)
+            expect(page.locator(".flow")).to_have_count(0)
+
     def test_reviewed_local_plan_executes_on_mobile_and_shows_the_result(self):
         from unittest.mock import patch
         from test_implementation import setup, profile, respond
