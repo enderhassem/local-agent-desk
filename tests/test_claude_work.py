@@ -44,6 +44,7 @@ class ClaudeWork(TestCase):
         self.repo = Path(self.job["repo"])
         self.repo.mkdir(parents=True)
         self.denied = False
+        self.plan_call = 2
         self.permission = None
 
     def transcript_path(self, cwd, chat):
@@ -62,7 +63,7 @@ class ClaudeWork(TestCase):
         self.transcript = path
         chat, turn = path.stem, str(uuid.uuid4())
         mode = args[args.index("--permission-mode")+1]
-        answer = planning.DEMO_PLAN if self.start.call_count == 2 else "Resultado de prueba."
+        answer = planning.DEMO_PLAN if self.start.call_count == self.plan_call else "Resultado de prueba."
         message = dict(model=SPEC["model"],content=[dict(type="text",text=answer)])
         with path.open("a") as out:
             out.write(json.dumps(dict(type="assistant",uuid=turn,sessionId=chat,message=message))+"\n")
@@ -75,9 +76,30 @@ class ClaudeWork(TestCase):
                  permission_denials=[{"tool_name":"mcp__demo__details","tool_input":{"sql":"internal"}},
                                      {"tool_name":"mcp__demo__details"},{"tool_name":"Bash"}] if self.denied else []),
         ]
+        if "--tools" in args and not args[args.index("--tools")+1] and "--strict-mcp-config" in args:
+            stream[0].update(tools=[],mcp_servers=[])
+            del stream[1]
         if self.permission:
             stream.insert(2,dict(type="control_request",request_id="fixture",request=self.permission))
         return iter(json.dumps(dict(e,session_id=chat)).encode() for e in stream)
+
+    def test_evidence_only_consolidates_a_blocked_answer_and_plans_without_more_lookups(self):
+        self.plan_call = 3
+        self.denied = True
+        claude_local.run(self.store,self.job,Event())
+        card, = self.store.board()["cases"]
+        self.denied = False
+        resume = self.store.request(self.pid,card["revision"],"resume",card["chat"]["id"],True,
+                                    workflow=planning.WORKFLOW,assignment=SPEC,evidence_only=True)
+        plan = claude_local.run(self.store,resume,Event())
+        claude_local.run(self.store,plan,Event())
+        updated, = self.store.board()["cases"]
+        self.assertEqual(updated["workflow"]["state"],"decision")
+        self.assertEqual([a["chat"] for a in updated["attempts"]], [card["chat"]["id"]]*3)
+        for call in self.start.call_args_list[1:]:
+            args = call.args[0]
+            self.assertIn("--strict-mcp-config",args)
+            self.assertEqual(args[args.index("--tools")+1],"")
 
     def test_project_turns_resume_one_session_and_only_approval_enables_edits(self):
         self.store.edit_skill("plan", 0, "Verify the input with the local tools")

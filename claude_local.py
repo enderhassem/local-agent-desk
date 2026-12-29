@@ -402,7 +402,7 @@ def command(directory, spec, chat, resume, service):
     return args, env
 
 
-def project_command(directory, repo, spec, chat, resume, implement):
+def project_command(directory, repo, spec, chat, resume, implement, evidence_only=False):
     # Use the local CLI's profile, settings, skills, MCP servers and permission rules.
     # --print otherwise auto-starts project .mcp.json, even from an untrusted PR.
     mode = "acceptEdits" if implement else "default"
@@ -412,7 +412,10 @@ def project_command(directory, repo, spec, chat, resume, implement):
             "--input-format","stream-json","--permission-prompts","host",
             "--permission-prompt-tool","stdio","--prompt-suggestions","false",
             "--system-prompt-snapshot","off"]
-    if not implement:
+    if evidence_only:
+        args.extend(["--safe-mode", "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                     "--disable-slash-commands", "--max-turns", "1"])
+    elif not implement:
         args.extend(investigation_flags())
     if resume:
         args += ["--resume",str(transcript(directory,chat,True,repo))]
@@ -516,6 +519,7 @@ def run(store, job, stop):
                 raise Blocked("Falta autorizar Claude.")
             validate_choice(spec, {"claude":store.claude.catalog()})
         is_plan, implement = job["action"] == "plan", job["action"] == "implement"
+        evidence_only = job.get("evidence_only", False)
         if (is_plan or implement) and (not job["chat"] or not job.get("previous")):
             raise Blocked("Falta el chat verificado de la investigación.")
         chat = job["chat"] or str(uuid.uuid4())
@@ -529,7 +533,7 @@ def run(store, job, stop):
         with isolated(store.root,chat,bool(repo)) as directory, transport as service:
             previous = None
             if repo:
-                args, env = project_command(directory,repo,spec,chat,bool(job["chat"]),implement)
+                args, env = project_command(directory,repo,spec,chat,bool(job["chat"]),implement,evidence_only)
                 if job["chat"]:
                     require_closed_chat(chat, directory, env)
             if job["chat"]:
@@ -546,7 +550,7 @@ def run(store, job, stop):
                 previous = prior["note"]
             if repo:
                 prompt = planning.local_prompt(job)
-                if not implement:
+                if not implement and not evidence_only:
                     prompt = ("Puedes consultar los MCP de lectura del perfil. En este turno nuevo, verifica "
                               "la evidencia pendiente de turnos anteriores con las herramientas disponibles. "
                               "Si una operación es denegada en este turno, no la repitas ni busques otra vía. "
@@ -577,7 +581,7 @@ def run(store, job, stop):
                     store.update(job,"running")
                     if repo:
                         def ask(tool, args, partial):
-                            return store.permissions.ask(store,job,chat,stop,tool,args,partial)
+                            return not evidence_only and store.permissions.ask(store,job,chat,stop,tool,args,partial)
                         events,err = stream_turn(proc,prompt,chat,stop,ask)
                         if stop.is_set():
                             store.update(job,"cancelled",note="Se detuvo el proceso local de Claude.")
@@ -613,7 +617,7 @@ def run(store, job, stop):
                               and not e.get("parent_tool_use_id")), {})
             result = next((e for e in reversed(events) if e.get("type")=="result"), {})
             answer = result.get("result") if native else service.text
-            if not repo and (init.get("tools") != [] or init.get("mcp_servers") != []
+            if (not repo or evidence_only) and (init.get("tools") != [] or init.get("mcp_servers") != []
                              or any(p.get("path") != "builtin" for p in init.get("plugins",[]))):
                 raise Blocked("Claude no confirmó el aislamiento del turno.")
             if (proc.returncode or not isinstance(answer,str) or not answer.strip()
@@ -623,7 +627,7 @@ def run(store, job, stop):
                     or result.get("type") != "result" or result.get("is_error") is not False
                     or result.get("result") != answer or (not repo and result.get("permission_denials"))):
                 raise Blocked("Claude no confirmó la configuración o el resultado.")
-            if native and not repo and any(x.get("type") not in ("thinking","redacted_thinking","text")
+            if native and (not repo or evidence_only) and any(x.get("type") not in ("thinking","redacted_thinking","text")
                               for e in events if e.get("type")=="assistant"
                               for x in e["message"]["content"]):
                 raise Blocked("No se confirmó un turno de solo lectura en Claude Code.")

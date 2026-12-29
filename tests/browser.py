@@ -127,7 +127,9 @@ class BrowserTest(TestCase):
         store.update(job,"blocked",verified=True,turn="one",note="Consulta pendiente.",
                      denied_tools=[tool],partial_answer=json.dumps({"diagnosis":"Falta **evidencia**."}))
         store.observe(sample(age=5))  # A newer observation makes the old workflow stale.
-        with patch.object(claude_local,"BINARY",Path("/usr/bin/false")), panel(self.root) as page:
+        (self.root/"source"/".git").mkdir(parents=True)
+        (store.root/"repositories.json").write_text(json.dumps({"default":str(self.root/"source")}))
+        with patch.object(claude_local,"BINARY",Path("/usr/bin/false")), patch("server.Center.refresh_codex"), panel(self.root) as page:
             for panel_id in ("#detail","dialog"):
                 report = page.locator(panel_id+" .permission-report")
                 expect(report.locator("code").first).to_have_text(tool)
@@ -137,10 +139,14 @@ class BrowserTest(TestCase):
                     page.locator("[data-chat]").first.click()
             page.keyboard.press("Escape")
             page.route("**/api/action",lambda route: route.fulfill(status=202,json={}))
-            with page.expect_request("**/api/action") as request:
-                page.locator('[data-action="resume"]').click()
-            body = request.value.post_data_json
-            self.assertEqual((body["action"],body["chat"]),("resume",CHAT))
+            for selector, evidence in [('[data-action="resume"]:not([data-evidence-only])',False),("[data-evidence-only]",True)]:
+                with page.expect_request("**/api/action") as request:
+                    page.locator(selector).click()
+                body = request.value.post_data_json
+                self.assertEqual((body["action"],body["chat"],body.get("evidence_only",False)),("resume",CHAT,evidence))
+                # The mocked action leaves the case in Guardia while the UI navigates to En progreso.
+                expect(page.locator('[data-view="2"]')).to_have_attribute("aria-current","page")
+                page.locator('[data-view="0"]').click()
 
     def test_html_script_preview_has_no_panel_access_and_comments_require_exact_review(self):
         from unittest.mock import patch
@@ -192,6 +198,7 @@ catch { document.getElementById('result').textContent='Aislado'; }
             self.assertTrue(page.locator("dialog").evaluate("d=>d.scrollWidth<=d.clientWidth"))
             page.locator("dialog [data-deny]").click()
             page.locator("#detail .partial-answer > summary").click(timeout=10000)
+            expect(page.locator("[data-evidence-only]")).to_have_count(0)
             expect(page.locator("#detail .partial-answer strong")).to_have_text("evidence",timeout=10000)
             expect(page.locator("[data-authorize]")).to_have_count(0)
             page.locator(".thread-id").click()

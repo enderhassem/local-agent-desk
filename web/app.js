@@ -714,6 +714,10 @@ function detail(c) {
       ${problem && last.note!==brief.blocked ? `<div class="result red" role="status">${md.render(last.note)}</div>` : ""}
       ${c.permission ? `<button class="primary" data-permission="${c.permission.token}">Revisar permiso</button>` : ""}
       ${permissionReport(last, launch==="resume" && !dirty)}
+      ${canCheck && launch==="resume" && last?.assignment.provider==="claude" && last.partial_answer && [...launches,"plan"].includes(last.action) ?
+        `<button class="secondary" data-action="resume" data-evidence-only ${dirty || sending?"disabled":""}>
+          ${icon("play")}Continuar con la evidencia reunida</button>
+        <small>Claude consolidará el diagnóstico y preparará el plan en el mismo chat, sin ejecutar comandos ni consultas nuevas.</small>` : ""}
       ${quick ? `<div class="quick-start">
         ${picker(c)}
         ${launch ? `<div class="actions">${button(launch)}
@@ -1013,13 +1017,14 @@ async function toggleFollow(button) {
     ($(`${target} ${selector}`) || $("nav [aria-current]"))?.focus({preventScroll:true});
   }
 }
-async function send(c, action, confirmed, steps, assignment, check) {
+async function send(c, action, confirmed, steps, assignment, check, evidenceOnly) {
   if (sending) return;
   sending = true;
   document.querySelectorAll("[data-action],[data-check]").forEach(b=>b.disabled=true);
   try {
     const workflow = supportsPlan() && launches.includes(action) ? "investigate_plan" : undefined;
-    await api("/api/action", {id:c.id, revision:c.revision, chat:c.chat?.id || null, action, confirmed,steps,workflow,assignment,check});
+    await api("/api/action", {id:c.id, revision:c.revision, chat:c.chat?.id || null, action, confirmed,steps,workflow,assignment,check,
+      evidence_only:evidenceOnly});
     if (workflow) draft=undefined;
     if (!check && selected===c.id && (workflow || ["take","take_investigate"].includes(action))) {
       view=2; filter=""; $("#search").value="";
@@ -1115,6 +1120,7 @@ document.addEventListener("click", event => {
   }
   if (d.propose) return dialog("Solicitar "+safe(purposes[d.propose]),`<p>${md.compact(c.title)}</p><code>${safe(c.key)}</code><p>Solo registra una decisión pendiente en tu Mac. Ningún agente ejecutará esta acción.</p>`,
     ()=>save(c,"/api/request",{kind:d.propose}));
+  if ("evidenceOnly" in d) return send(c,"resume",true,undefined,selectedSpec(c),undefined,true);
   if (d.action) return act(c,d.action);
   if (d.case) {
     selected = d.case;

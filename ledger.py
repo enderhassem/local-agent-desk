@@ -757,7 +757,8 @@ class Ledger:
                 raise Conflict("El resumen cambió. Vuelve a abrirlo para revisar la última versión.")
             summaries.edit(db, pid, version, doc, fields, note)
 
-    def request(self, pid, revision, action, chat, enforce=False, steps=(), workflow=None, assignment=None, check=None):
+    def request(self, pid, revision, action, chat, enforce=False, steps=(), workflow=None, assignment=None, check=None,
+                evidence_only=False):
         """Check the revision, local ownership, provider and capacity in the same transaction."""
         require(workflow is None or (workflow == planning.WORKFLOW and action in planning.LAUNCHES))
         if check is not None:
@@ -782,6 +783,10 @@ class Ledger:
                 raise Conflict("Hay un plan pendiente de decisión en este chat.")
             if action not in allowed or chat != (row["monitor_id"] or self._chat_id(last)):
                 raise Conflict(reason or "Acción o chat no disponible")
+            if evidence_only:
+                require(self.repo and self.interactive and action == "resume" and not check and
+                        spec["provider"] == "claude" and last and last.get("partial_answer") and
+                        last["action"] in planning.LAUNCHES + ("plan",))
             if assignment is not None:
                 self._save_choice(db, pid, spec)
             if action in ("inspect", "cancel"):
@@ -817,7 +822,7 @@ class Ledger:
                 db.execute("INSERT INTO workflows(investigation,observed,scope) VALUES (?,?,?)",
                            (aid, row["observed"], row["scope_key"]))
             return self._job(db, row, id=aid, problem=pid, action=action, chat=chat, assignment=spec,
-                        workflow=workflow, check=check,
+                        workflow=workflow, check=check, evidence_only=evidence_only,
                         codex_route=self.codex_route if spec["provider"] == "codex" else None,
                         predecessor=last if action=="restart" else None,
                         previous=last["turn"] if last else None, data=data, observed=row["observed"],
@@ -888,6 +893,7 @@ class Ledger:
                 db.execute("UPDATE workflows SET planning=? WHERE investigation=?", (aid, job["id"]))
                 return self._job(db, row, id=aid, problem=job["problem"], action="plan", chat=last["chat"],
                             assignment=job["assignment"], previous=previous, workflow=planning.WORKFLOW,
+                            evidence_only=job.get("evidence_only",False),
                             observed=job["observed"], codex_route=job.get("codex_route"),
                             data=job.get("data"), repo=job.get("repo"))
 
