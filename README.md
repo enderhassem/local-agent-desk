@@ -40,6 +40,14 @@ The first investigation creates a shallow Git checkout under `.control/personal/
 
 The SQLite ledger reserves at most five concurrent or uncertain jobs. Restarting never starts old work. Chat continuation has no panel time limit, but depends on provider retention, matching identity and a verified inactive turn. External monitor chats are observational.
 
+## Claude investigations
+
+Investigations and plans use Claude Code with `dontAsk`, a limited set of built-in tools and a per-process guard for the read MCP calls listed in [claude_local.py](claude_local.py). This supports lookups that Claude's plan mode would reject when a server omits the read-only hint. Use a trusted profile with read-only shell permissions and a BigQuery connector that enforces read-only SQL. SQL execution still requires an existing grant in the local profile. The panel does not grant SQL access or change global settings.
+
+If Claude finishes a turn with a permission denial, the panel shows the tool names and the partial response in the case and chat history. **Verificar ID** can recover an older blocked response when the transcript through that turn matches its original receipt. Use **Continuar y preparar plan** after resolving access. The blocked attempt stays in history, and only a completed investigation can start the planning turn.
+
+If you continued a blocked investigation in Claude Code, let that turn finish and close the interactive session first. The panel checks `claude agents --json` before resuming. Only an explicit investigation resume can accept a later completed turn in the same conversation after verifying the saved transcript prefix. Planning and implementation still require the exact latest receipt.
+
 ## Stage skills
 
 With a repository configured, open **Skills** to edit and preview the Markdown instructions for each of the eight stages. **Guardar skill** applies to future turns across cases on this Mac. The panel takes a snapshot when it reserves a turn. Private overrides live in SQLite under `.control/`. **Restaurar original** restores the matching [built-in skill](stage_skills). A stale edit returns HTTP 409.
