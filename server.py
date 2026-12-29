@@ -16,11 +16,12 @@ import codex_local
 import claude_local
 import planning
 import reviews
+import external_reviews
 import workspace
 import comments
 from demo import fixtures, inbox, trial
 from ledger import Conflict, Ledger
-from snapshots import ID, ROOT, Invalid, matches, require, valid_uuid, utc
+from snapshots import ID, ROOT, Invalid, matches, origin_key, require, valid_uuid, utc
 
 WEB = Path(__file__).resolve().parent / "web"
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -34,6 +35,7 @@ for asset in ("markdown.js", "diagram-worker.js", "markdown.css", "vendor/markdo
 class Center:
     def __init__(self, store):
         self.store = store
+        self.external = external_reviews.Watcher(store)
         self.stops = {}
         self.feeds = {}
         self.lock = threading.RLock()
@@ -97,6 +99,8 @@ class Center:
                 data["interactive"] = self.store.interactive
                 data["native"] = bool(self.store.repo)
                 if self.store.interactive:
+                    if self.store.repo:
+                        self.external.attach(data["cases"])
                     pending = self.store.permissions.snapshot()
                     for card in data["cases"]:
                         feed = self.feeds.get(card["id"])
@@ -231,11 +235,44 @@ class Center:
             self.store.update(job, "failed", note="No se pudo iniciar el proceso local.")
             raise Conflict("No se pudo iniciar el agente.") from None
 
+    def check_monitor(self, pid, rev, assignment, reuse):
+        # Do provider I/O outside the write transaction and the board lock.
+        with self.store.db() as db:
+            row = self.store._case(db,pid,rev)
+            require(row["scope_key"].startswith("pr/") and self.store.interactive and self.store.repo
+                    and json.loads(row["snapshot"])["scope"]["repo"].lower() in self.store.github)
+            source = reviews.monitor(db, origin_key(row["scope_key"]))
+        if not source or source["monitor_state"] != "completed":
+            if reuse:
+                raise Conflict("No hay un review externo finalizado para este PR.")
+            return None
+        chat = source["monitor_id"]
+        if reuse and chat != reuse["chat"]:
+            raise Conflict("El chat ya no corresponde al PR.")
+        route = self.store.codex_route
+        snapshot = json.loads(source["snapshot"])
+        current = external_reviews.observe(self.store,chat,snapshot["scope"])
+        if not current and snapshot.get("chat",{}).get("state") in ("active","unknown"):
+            raise Conflict("No se pudo volver a comprobar el cierre del review externo.")
+        if current and current["state"] in ("active","unknown"):
+            raise Conflict("El review externo sigue activo o sin confirmar.")
+        if reuse:
+            if (not current or not current["reusable"] or current["state"] != "completed"
+                    or current["turn"] != reuse["turn"] or current["assignment"] != assignment):
+                raise Conflict("El turno o el modelo cambió. Actualiza antes de repetir el review.")
+            return dict(reuse, revision=source["revision"], route=route)
+
     def review(self, body, cancel):
         fields = {"id","revision","confirmed","attempt" if cancel else "assignment"}
+        if not cancel and isinstance(body,dict) and "reuse" in body:
+            fields.add("reuse")
+            reuse = body["reuse"]
+            require(isinstance(reuse,dict) and set(reuse)=={"chat","turn"}
+                    and valid_uuid(reuse["chat"]) and valid_uuid(reuse["turn"]))
         require(isinstance(body,dict) and set(body)==fields and body["confirmed"] is True)
         pid, rev = body["id"], body["revision"]
         require(matches("[0-9a-f]{32}",pid) and type(rev) is int and 0 < rev < 2**63)
+        checked = None if cancel else self.check_monitor(pid,rev,body["assignment"],body.get("reuse"))
         with self.lock:
             if cancel:
                 aid = body["attempt"]
@@ -248,7 +285,7 @@ class Center:
                         raise Conflict("No hay un review activo para cancelar.")
                     self.stops[pid].set()
                 return {"attempt":aid}
-            job = self.store.start_review(pid,rev,body["assignment"])
+            job = self.store.start_review(pid,rev,body["assignment"],checked)
             self.start(job)
             return {"attempt":job["id"]}
 

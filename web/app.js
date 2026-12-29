@@ -322,7 +322,7 @@ function render() {
   if (selected && !term && !filter) sessionStorage.setItem("desk.selected."+view,selected);
   $("#list").innerHTML = renderGroups(cards, c => {
     const {current, line} = stageProgress(c);
-    const review = c.review?.history[0];
+    const review = externalPending(c.review?.external) && !reviewing(c) ? null : c.review?.history[0];
     const permission = decisions && c.permission;
     return `
     <div class="case-row"><button class="row" data-case="${c.id}" aria-pressed="${c.id===selected}">
@@ -334,7 +334,7 @@ function render() {
         <span class="row-meta">
           ${c.support && !isNew(c) ? safe(owners[c.support.owner]) : ""}
           <span class="source">${icon(c.scope.kind)}${sources[c.source]}</span>
-          ${view===REVIEWS ? reviewBadge(review) : c.chat ? `<span class="live ${states[c.chat.state][1]}">${icon("agent")}${states[c.chat.state][0]}</span>` : ""}
+          ${view===REVIEWS || c.review?.external ? currentReviewBadge(c) : c.chat ? `<span class="live ${states[c.chat.state][1]}">${icon("agent")}${states[c.chat.state][0]}</span>` : ""}
         </span>
       </span>
       ${line}
@@ -693,29 +693,50 @@ function watchedCase(id) {
     c.review?.history.some(a=>a.chat===id));
 }
 
-function watchChat(id) {
-  const c = watchedCase(id);
+function watchChat(id, external=null) {
+  const c = external || watchedCase(id);
   if (!c) return notify("El chat ya no está disponible.");
   history.replaceState(null,"","#live/"+id);
-  dialog("Actividad en vivo",`<div class="watch" data-session="${safe(id)}">
+  dialog(external ? "Actividad del review externo" : "Actividad en vivo",`<div class="watch" data-session="${safe(id)}" ${external ? `data-external="${safe(c.id)}"` : ""}>
     <strong>${safe(c.title)}</strong><code class="history-id">${safe(id)}</code>
     <div class="watch-status" role="status"></div>
     <ol class="watch-events" aria-label="Actividad reciente" tabindex="0"></ol>
     <div class="watch-footer"></div>
-    <button class="text" data-record="${safe(id)}">Historial de sesiones ${icon("right")}</button>
+    ${external ? "" : `<button class="text" data-record="${safe(id)}">Historial de sesiones ${icon("right")}</button>`}
   </div>`);
   updateWatch();
+}
+
+function updateEvents(list,events,empty) {
+  const html=events.map(e=>`<li><div><b>${safe(e.label)}</b>
+    ${e.at ? `<time>${utc(e.at).slice(11)}</time>` : ""}</div>${e.text ? `<p>${safe(e.text)}</p>` : ""}</li>`).join("") || `<li>${empty}</li>`;
+  if (list.lastFeed!==html) {
+    const follow=list.scrollHeight-list.scrollTop-list.clientHeight<36;
+    list.innerHTML=html;
+    list.lastFeed=html;
+    if (follow) list.scrollTop=list.scrollHeight;
+  }
 }
 
 function updateWatch(offline=false) {
   const panel=modal.querySelector(".watch");
   if (!modal.open || !panel) return;
-  const id=panel.dataset.session;
-  const c=watchedCase(id);
+  const {session:id,external}=panel.dataset;
+  const c=external ? data.cases.find(item=>item.id===external && item.review?.external?.chat===id) : watchedCase(id);
   const status=panel.querySelector(".watch-status"), footer=panel.querySelector(".watch-footer");
   if (offline || !c) {
     status.textContent=offline ? "Sin conexión · Última actividad recibida" : "El chat ya no está activo en este caso.";
     footer.replaceChildren();
+    return;
+  }
+  const list=panel.querySelector(".watch-events");
+  if (external) {
+    const session=c.review.external;
+    status.innerHTML=`${externalBadge(session)} ${externalInfo(session)} ${externalLink(session)}`;
+    updateEvents(list,session.events,"Sin actividad registrada para este turno.");
+    footer.textContent=session.state==="active" ? "Se actualiza automáticamente. Cerrar esta ventana no detiene el review." :
+      session.state==="unknown" ? "Falta confirmar el estado de esta sesión." :
+      "El turno terminó. Cierra esta ventana para ver las opciones de review.";
     return;
   }
   const review=c.review?.history.find(a=>a.chat===id);
@@ -723,20 +744,12 @@ function updateWatch(offline=false) {
   const running=["starting","running"].includes(last.state);
   status.innerHTML=`${tag(pending?"blocked":last.state,pending?"Permiso pendiente":undefined)}
     ${safe(providerNames[last.assignment.provider])} · ${safe(review ? stages.review : stages[phase(c)])} · #${last.id}`;
-  const list=panel.querySelector(".watch-events");
   if (running) {
     const events=[...(c.live?.events || [])];
     const text=c.live?.draft || pending?.partial;
     if (text && !events.some(e=>e.text===text)) events.push({label:providerNames[last.assignment.provider],text});
     if (pending) events.push({label:"Esperando tu decisión",text:pending.tool});
-    const html=events.map(e=>`<li><div><b>${safe(e.label)}</b>
-      ${e.at ? `<time>${utc(e.at).slice(11)}</time>` : ""}</div>${e.text ? `<p>${safe(e.text)}</p>` : ""}</li>`).join("");
-    if (list.lastFeed!==html) {
-      const follow=list.scrollHeight-list.scrollTop-list.clientHeight<36;
-      list.innerHTML=html || "<li>Esperando el siguiente mensaje del agente…</li>";
-      list.lastFeed=html;
-      if (follow) list.scrollTop=list.scrollHeight;
-    }
+    updateEvents(list,events,"Esperando el siguiente mensaje del agente…");
     footer.innerHTML=pending ? `<button class="primary" data-permission="${pending.token}">Revisar permiso</button>` :
       c.live ? "<small>La vista se actualiza automáticamente. Puedes cerrarla sin detener al agente.</small>" :
         "<small>Este turno comenzó antes de la actualización. Solo se muestran su estado y las solicitudes de permiso.</small>";
@@ -785,6 +798,25 @@ function reviewPermission(token) {
   box.querySelector("[data-deny]").onclick=()=>decide(false);
 }
 
+function externalBadge(session) {
+  const labels={active:"Review externo en curso",unknown:"Review externo sin confirmar",
+    completed:"Review externo finalizado",failed:"Review externo fallido",cancelled:"Review externo cancelado"};
+  return tag(session.state,labels[session.state]);
+}
+function externalInfo(session) {
+  if (!session.turn && !session.assignment) return "Monitor · Sesión sin verificar";
+  return `Codex${session.assignment ? " · "+safe(specLabel(session.assignment)) : ""}${session.updated ? " · "+utc(session.updated) : ""}`;
+}
+function externalLink(session) {
+  return session.turn || session.assignment?.provider==="codex" ?
+    `<a href="codex://threads/${safe(session.chat)}">Abrir en Codex ${icon("open")}</a>` : "";
+}
+const externalPending = session => ["active","unknown"].includes(session?.state);
+function currentReviewBadge(c) {
+  const {external,history}=c.review;
+  if (external && (!history.length || (externalPending(external) && !reviewing(c)))) return externalBadge(external);
+  return reviewBadge(history[0]);
+}
 function reviewBadge(attempt) {
   if (!attempt) return tag("pending","Sin review local");
   if (attempt.stale) return tag("unknown","Por revalidar");
@@ -813,29 +845,60 @@ function reviewResult(a, canDraft=false, linked=true) {
     ${permissionReport(a)}
   </div>`;
 }
+function reviewActions(c) {
+  if (reviewing(c)) return `<div class="actions">
+    <button class="secondary" data-cancel-review ${sending?"disabled":""}>${icon("stop")}Cancelar review</button>
+    </div><small>El informe aparecerá aquí.</small>`;
+  const {external,reason,history}=c.review;
+  if (externalPending(external)) return `<small>${external.state==="active" ?
+    "Podrás iniciar otro review cuando termine este turno." : safe(reason || "Falta confirmar que el turno terminó.")}</small>`;
+  const blocked=reason || (!data.catalog && "No se pudo cargar el catálogo de modelos.");
+  const reusable=external?.reusable && external.assignment && external.turn;
+  const why=external && !reusable && (external.reason || "Falta verificar la sesión para reutilizarla.");
+  const label=external ? "Nuevo review en otro chat" : history.length ? "Repetir review" : "Hacer review";
+  return `<div class="actions">
+      <button class="primary" data-review ${blocked || sending?"disabled":""}>${icon("play")}${label}</button>
+      ${external ? `<button class="secondary" data-reuse-review ${blocked || sending || !reusable?"disabled":""}>Repetir en la misma sesión</button>` : ""}
+    </div>
+    <small>${safe(blocked || why || "Se comprueba la revisión actual en GitHub. Tú eliges qué publicar.")}</small>`;
+}
 function reviewPanel(c) {
   if (!c.review) return "";
-  const {history,reason}=c.review, [latest,...prior]=history;
-  const busy=reviewing(c);
+  const [latest,...prior]=c.review.history;
+  const external=!reviewing(c) && c.review.external;
+  const watching=externalPending(external);
   const canDraft=latest?.state==="completed" && latest.verified && !latest.stale && c.destinations?.GitHub;
   return `<section class="pr-review">
-    <div class="spread"><h3>${icon("pr")} Review privado</h3>${reviewBadge(latest)}</div>
-    <div class="actions">
-      ${busy ? `<button class="secondary" data-cancel-review ${sending?"disabled":""}>${icon("stop")}Cancelar review</button>` :
-        `<button class="primary" data-review ${reason || sending || !data.catalog?"disabled":""}>${icon("play")}${latest?"Repetir review":"Hacer review"}</button>`}
-    </div>
-    <small>${busy ? "El informe aparecerá aquí." : safe(reason || "Se comprueba la revisión actual en GitHub. Tú eliges qué publicar.")}</small>
+    <div class="spread"><h3>${icon("pr")} Review privado</h3>${currentReviewBadge(c)}</div>
+    ${external ? `<small>${externalInfo(external)}</small>
+      <a class="thread-id" href="#live/${safe(external.chat)}">${safe(external.chat)}</a>
+      <div class="actions watch-actions">
+        <button class="${watching?"primary":"secondary"}" data-watch-external="${safe(external.chat)}">${icon("agent")}${external.state==="active"?"Ver en vivo":latest?"Ver review externo":"Ver actividad"}</button>
+        ${externalLink(external)}
+      </div>` : ""}
+    ${reviewActions(c)}
+    ${external && latest ? `<div class="spread local-review"><h4>Último review local</h4>${watching ? reviewBadge(latest) : ""}</div>` : ""}
     ${latest ? reviewResult(latest,canDraft) : ""}
+    ${reviewing(c) && c.review.external ? `<button class="text" data-watch-external="${safe(c.review.external.chat)}">Ver review externo ${icon("right")}</button>` : ""}
     ${prior.map(a=>`<details class="review-${a.id}">
         <summary>Review #${a.id} · ${safe(a.head?.slice(0,8)) || "Sin SHA"} · ${states[a.state][0]}</summary>
         ${reviewResult(a)}</details>`).join("")}
   </section>`;
 }
-function requestReview(c,cancel) {
-  const last=c.review.history[0];
+function requestReview(c,cancel,reuse=false) {
+  const {external,history:[last]}=c.review;
   const target=`<p>${md.compact(c.title)}</p><code>${safe(c.scope.repo)} #${c.scope.number}</code>`;
   if (cancel) return dialog("Cancelar review",target+`<p>Se detendrá solo el review #${last.id}.</p>`,
     ()=>save(c,"/api/review/cancel",{confirmed:true,attempt:last.id}));
+  if (reuse) {
+    const {assignment,chat,turn}=external;
+    dialog("Repetir en la misma sesión",target+`
+      <p>${safe(specLabel(assignment))}</p><code class="history-id">${safe(chat)}</code>
+      <p>Codex continuará este chat con <code>ender-pr-review</code> para revisar la base y el HEAD actuales. Los hallazgos quedarán privados.</p>`,
+      ()=>save(c,"/api/review",{confirmed:true,assignment,reuse:{chat,turn}}));
+    $("#confirm").textContent="Repetir review";
+    return;
+  }
   let assignment=last?.assignment || c.assignment || data.default;
   dialog(last?"Repetir review":"Hacer review",target+`
     <div class="picker review-picker">${modelSelector(assignment,false)}</div>
@@ -858,7 +921,8 @@ function detail(c) {
   const s = c.scope, last = c.attempts[0];
   const brief = caseText(c);
   const available = launchInfo(c);
-  const reason = c.review && c.chat?.owner==="monitor" ? "El chat del monitor se conserva aparte de los reviews." : available.reason;
+  const monitor=c.chat?.owner==="monitor" && c.review?.external?.chat===c.chat.id;
+  const reason = monitor ? "" : c.review && c.chat?.owner==="monitor" ? "El chat del monitor se conserva aparte de los reviews." : available.reason;
   const manual = supportsPlan() ? c.manual_request : c.pending;
   const {current, steps, line} = stageProgress(c);
   let info;
@@ -934,12 +998,12 @@ function detail(c) {
       <small>${utc(last.updated)} · La etapa se conserva</small>
       ${last.state==="completed" ? md.render(last.note,"result") : ""}</section>` : ""}
     ${flowPanel(c)}
-    <section>
+    <section class="case-chat">
       ${quick || view===REVIEWS ? "" : picker(c)}
-      <div class="chat-head">${icon("agent")} ${safe(providerNames[c.chat?.assignment?.provider] || (c.chat?"Chat":"Agente"))} ${c.chat ? tag(c.chat.state) : '<span class="tag gray">Sin sesión</span>'}</div>
+      ${monitor ? "" : `<div class="chat-head">${icon("agent")} ${safe(providerNames[c.chat?.assignment?.provider] || (c.chat?"Chat":"Agente"))} ${c.chat ? tag(c.chat.state) : '<span class="tag gray">Sin sesión</span>'}</div>
       ${c.chat ? `<small class="applied">${c.chat.owner==="monitor"?"Fuente":last?.effective?"Verificado":"Solicitado"} · ${safe(specLabel(c.chat.assignment))}</small>` : ""}
       ${c.chat?.id ? `<a class="thread-id" href="#chat/${c.chat.id}" data-chat>${safe(c.chat.id)}${icon("open")}</a>` : ""}
-      ${openButton(c,last)}
+      ${openButton(c,last)}`}
       ${last?.verified ? `<div class="proof">${icon("done")}ID y turno verificados · ${utc(last.verified).slice(11)}</div>` : ""}
       ${!problem && last?.note && !((c.workflow || checkName(last)) && last.state==="completed") ? md.render(last.note,"result") : ""}
       ${!quick && reason ? `<p class="agent-info">${safe(reason)}</p>` : ""}
@@ -1012,14 +1076,16 @@ function openLink() {
   }
   if (!data || !/^(chat|live)\//.test(chat)) return;
   const byChat=a=>a.chat===chat.slice(5);
-  const c = data.cases.find(item=>item.chat?.id===chat.slice(5) || item.attempts.some(byChat) || item.review?.history.some(byChat));
+  const c = data.cases.find(item=>item.chat?.id===chat.slice(5) || item.attempts.some(byChat) || item.review?.history.some(byChat) || item.review?.external?.chat===chat.slice(5));
   if (!c) return notify("El chat no está vinculado a este panel.");
   if (!matchesLinear(c)) linearSelection.add(norm(linearStatus(c)));
   const review=c.review?.history.find(byChat);
-  view = review && inView(c,REVIEWS) ? REVIEWS : views.findIndex((_,i)=>inView(c,i));
+  const external=c.review?.external?.chat===chat.slice(5) && !(review && reviewing(c));
+  view = (review || external) && inView(c,REVIEWS) ? REVIEWS : views.findIndex((_,i)=>inView(c,i));
   filter = ""; $("#search").value = ""; selected = c.id;
   render();
   document.body.classList.add("focused");
+  if (external && (!review || chat.startsWith("live/"))) return watchChat(chat.slice(5),c);
   if (chat.startsWith("live/") && (review || (c.chat?.owner==="local" && c.chat.id===chat.slice(5) && active(c)))) {
     return watchChat(chat.slice(5));
   }
@@ -1205,11 +1271,11 @@ async function refresh(force=false) {
     updateWatch(true);
     $("#alert").textContent = "Sin conexión al panel. Si el servidor está detenido, haz doble clic en Abrir.command en el Mac.";
     $("#alert").hidden = false;
-    document.querySelectorAll("[data-review],[data-cancel-review],[data-action],[data-authorize],[data-report],[data-follow],[data-check],[data-skills],[data-permission],[data-desktop]").forEach(b=>b.disabled=true);
+    document.querySelectorAll("[data-review],[data-reuse-review],[data-cancel-review],[data-action],[data-authorize],[data-report],[data-follow],[data-check],[data-skills],[data-permission],[data-desktop]").forEach(b=>b.disabled=true);
   } finally {
     loading = false;
     if (pendingRefresh) { pendingRefresh = false; refresh(true); }
-    else nextPoll = setTimeout(refresh, data?.cases.some(c => reviewing(c) || ["starting","running"].includes(c.chat?.state)) ? (data.demo?200:900) : 12000);
+    else nextPoll = setTimeout(refresh, data?.cases.some(c => reviewing(c) || c.review?.external?.state==="active" || ["starting","running"].includes(c.chat?.state)) ? (data.demo?200:900) : 12000);
   }
 }
 async function toggleFollow(button) {
@@ -1291,7 +1357,8 @@ document.addEventListener("click", event => {
     $(`[data-bucket="${d.bucket}"]`)?.focus({preventScroll:true});
     return;
   }
-  if ("review" in d || "cancelReview" in d) return requestReview(c,"cancelReview" in d);
+  if (d.watchExternal) return watchChat(d.watchExternal,c);
+  if ("review" in d || "cancelReview" in d || "reuseReview" in d) return requestReview(c,"cancelReview" in d,"reuseReview" in d);
   if ("finding" in d) {
     const attempt=c.review.history[0];
     return composeComment(c,"GitHub",attempt.report.findings[d.finding].draft,attempt.id);
