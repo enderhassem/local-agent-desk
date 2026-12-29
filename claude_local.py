@@ -285,12 +285,18 @@ def readback(directory, chat, turn, spec, receipt=None, native=False, repo=None,
     calls, denied = {}, []
     owner = None
     matched = False
+    bookkeeping_only = True
     with path.open("rb") as lines:
         for line in lines:
             digest.update(line)
             if not line.strip():
                 continue
             obj = json.loads(line)
+            # The CLI may append accounting records after a completed print turn.
+            # Accept only a known suffix for this session after the exact saved bytes.
+            if matched and (obj.get("sessionId") != chat or "message" in obj or
+                            obj.get("type") not in ("tools-used","api-request-route","permission-mode","cost-state")):
+                bookkeeping_only = False
             if obj.get("type") == "session-owner":
                 current = (obj.get("accountUuid"), obj.get("organizationUuid"))
                 if matched and (obj.get("sessionId") != chat or current != owner):
@@ -304,7 +310,7 @@ def readback(directory, chat, turn, spec, receipt=None, native=False, repo=None,
                     _collect_denials(obj, calls, denied)
             # The user may have continued a blocked investigation in the native CLI.
             # Match the original bytes before reading any later activity.
-            if (recover or resume) and receipt and not matched and digest.hexdigest() == receipt:
+            if native and receipt and not matched and digest.hexdigest() == receipt:
                 matched = True
                 if (not last or last.get("sessionId") != chat or last.get("uuid") != turn
                         or last["type"] != "assistant" or last["message"].get("model") != spec["model"]):
@@ -316,6 +322,8 @@ def readback(directory, chat, turn, spec, receipt=None, native=False, repo=None,
                         recover(tool_names(denied), answer)
                     return receipt
     checksum = digest.hexdigest()
+    if matched and bookkeeping_only:
+        return receipt
     if matched and resume and checksum != receipt:
         if (not owner or not owner[0] or last["type"] != "assistant" or last.get("uuid") == turn
                 or not valid_uuid(last.get("uuid")) or last["message"].get("stop_reason") != "end_turn"):

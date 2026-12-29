@@ -152,6 +152,11 @@ class ClaudeWork(TestCase):
         self.assertIsNone(card["workflow"]["planning"])
         check = self.store.request(self.pid,card["revision"],"inspect",card["chat"]["id"])
         claude_local.verify(self.store,check)
+        # Native Claude may flush bookkeeping after the original receipt was recorded.
+        with self.transcript.open("a") as out:
+            for kind in ("tools-used","api-request-route","permission-mode","cost-state"):
+                out.write(json.dumps(dict(type=kind,sessionId=card["chat"]["id"]))+"\n")
+        claude_local.verify(self.store,check)
         with self.transcript.open("a") as out:
             out.write('{"type":"user"}\n')
         with self.assertRaises(claude_local.Blocked):
