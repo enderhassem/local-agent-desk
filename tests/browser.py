@@ -178,6 +178,39 @@ catch { document.getElementById('result').textContent='Aislado'; }
             expect(page.locator("dialog .comment-form a")).to_have_attribute("href","https://github.com/demo/repo/pull/3#issuecomment-1")
             self.assertEqual(sent,["Reviewed"])
 
+    def test_history_opens_the_older_native_chat_when_the_latest_chat_is_isolated(self):
+        from unittest.mock import patch
+        import claude_local
+        from test_claude_work import SPEC
+        from providers import DEFAULT
+        store = Ledger(self.root/"personal")
+        store.interactive = True
+        store.repo = self.root/"source"
+        (store.repo/".git").mkdir(parents=True)
+        (store.root/"repositories.json").write_text(json.dumps({"default":str(store.repo)}))
+        store.claude = claude_local.ClaudeCode()
+        store.checked.add("codex")
+        store.codex_route = "fixture"
+        pid = store.observe(sample())
+        job = store.request(pid,1,"investigate",None,True,workflow=planning.WORKFLOW,assignment=SPEC)
+        Path(job["repo"]).mkdir(parents=True)
+        store.update(job,"running",chat=CHAT)
+        store.update(job,"blocked",verified=True,turn="one",receipt="cli-local:fixture")
+        card, = store.board()["cases"]
+        job = store.request(pid,card["revision"],"restart",CHAT,True,workflow=planning.WORKFLOW,assignment=DEFAULT)
+        other = CHAT[:-1]+"2"
+        store.update(job,"running",chat=other)
+        store.update(job,"blocked",verified=True,turn="two",receipt="fixture")
+        with patch("server.Center.refresh_codex"), panel(self.root) as page:
+            expect(page.locator("#detail [data-desktop]")).to_be_disabled()
+            page.locator("#detail button[data-chat]").click()
+            expect(page.locator(f'dialog [data-desktop="{other}"]')).to_be_disabled()
+            with patch("server.subprocess.run") as launch:
+                with page.expect_response("**/api/desktop") as opened:
+                    page.locator(f'dialog [data-desktop="{CHAT}"]').click()
+                self.assertEqual(opened.value.status,202)
+                self.assertEqual(launch.call_args.args[0][-3:],["--desktop","--resume",CHAT])
+
     def test_permission_review_partial_history_and_open_on_mobile(self):
         from unittest.mock import patch
         import codex_local
@@ -193,6 +226,7 @@ catch { document.getElementById('result').textContent='Aislado'; }
             page.set_viewport_size({"width":390,"height":844})
             page.locator("[data-case]").first.click()
             page.locator('[data-action="investigate"]').click()
+            expect(page.locator("#detail [data-desktop]")).to_be_disabled(timeout=10000)
             page.locator("#permissions [data-permission]").click(timeout=10000)
             expect(page.locator(".permission-review")).to_contain_text("printf example")
             self.assertTrue(page.locator("dialog").evaluate("d=>d.scrollWidth<=d.clientWidth"))

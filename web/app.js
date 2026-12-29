@@ -622,10 +622,17 @@ function editSummary(c) {
 }
 
 function openButton(c, attempt) {
-  if (!data.native || !attempt?.desktop || c.chat?.owner==="monitor") return "";
-  const app = attempt.assignment.provider==="claude" ? "Claude Desktop" : "Codex";
-  return `<button class="secondary open-desktop" data-desktop="${safe(attempt.chat)}" data-owner="${c.id}"
-    ${c.locked ? 'disabled title="Espera a que termine el turno activo"' : ""}>${icon("open")}Abrir en ${app}</button>`;
+  if (!data.native || !attempt?.chat || c.chat?.owner==="monitor") return "";
+  // The server resolves the latest attempt for this chat, even on an older history row.
+  const session = c.attempts.find(a=>a.chat===attempt.chat);
+  const app = session.assignment.provider==="claude" ? "Claude Desktop" : "Codex";
+  let reason = "";
+  if (c.locked) reason = active(c) ? "Disponible cuando termine el turno del caso." : "Falta confirmar si el turno terminó.";
+  else if (!session.verified) reason = "Falta verificar este chat.";
+  else if (!session.desktop) reason = "Este chat se guardó en un perfil separado. Puedes leer los resultados en el historial.";
+  return `<button class="secondary open-desktop" data-desktop="${safe(session.chat)}" data-owner="${c.id}"
+    ${reason ? "disabled" : ""}>${icon("open")}Abrir en ${app}</button>
+    ${reason ? `<small class="applied">${reason}</small>` : ""}`;
 }
 
 async function openDesktop(button) {
@@ -758,7 +765,7 @@ function detail(c) {
       <div class="actions">${controls.map(button).join("")}</div>
       ${claimStatus(c)}
       ${manual ? `<p class="historical">Solicitud manual pendiente · ${safe(purposes[manual.kind])} · ${utc(manual.requested)}</p>` : ""}
-      ${c.attempts.length ? `<div class="links"><button class="text" data-chat>Historial de intentos (${c.attempts.length})${icon("right")}</button></div>` : ""}
+      ${c.attempts.length ? `<div class="links"><button class="text" data-chat>Historial de sesiones · ${c.attempts.length} ${c.attempts.length===1?"intento":"intentos"}${icon("right")}</button></div>` : ""}
     </section>
     ${data.catalog && !c.pending && !c.locked && c.workflow?.state!=="authorized" && !c.historical && !c.support?.notice && !c.support?.closed && c.stage!=="validated" ?
        `<details class="gates requests"><summary>Solicitar autorización local</summary>
@@ -786,7 +793,7 @@ function historyFor(c, id = c.chat?.id) {
   if (id) history.replaceState(null, "", "#chat/" + id);
   const notice = c.chat?.owner === "monitor" ? "Chat observado por el monitor. No se ha consultado ni reanudado desde este panel."
     : "Historial del registro local. Verificar el ID relee el turno sin enviar mensajes.";
-  dialog("Historial de chats", `<p>${md.compact(c.title)}</p><code class="history-id">${safe(id || "ID no confirmado")}</code>
+  dialog("Historial de sesiones", `<p>${md.compact(c.title)}</p><code class="history-id">${safe(id || "ID no confirmado")}</code>
     <p>${notice}</p>${c.attempts.map(a=>`<div class="attempt"><div class="spread">
       <h3>${checkName(a) ? "Comprobación · "+checkName(a) : a.action==="implement"?"Implementación":a.action==="plan"?"Plan":a.action==="resume"?"Continuación":"Investigación"} · #${a.id}</h3>${tag(a.state)}</div>
       <small>${a.effective?"Verificado":"Solicitado"} · ${safe(specLabel(a.assignment))}</small>
